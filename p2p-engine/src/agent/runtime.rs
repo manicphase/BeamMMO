@@ -105,6 +105,9 @@ struct Agent {
     explicit_public: bool,
     now: u64,
     pending_restart: Option<(String, String)>,
+    beammp_launcher: String,
+    beammp_state: String,
+    beammp_proc: Option<std::process::Child>,
 }
 
 impl Agent {
@@ -528,6 +531,16 @@ impl Agent {
         println!();
 
         let explicit_public = cfg.public_p2p_endpoint.is_some();
+        let beammp_launcher = find_beammp_launcher(cfg.beammp_launcher.as_deref());
+        let beammp_state = if beammp_launcher.is_empty() {
+            "not found".to_string()
+        } else {
+            "ready".to_string()
+        };
+        if let Ok(mut dashboard) = dashboard.lock() {
+            dashboard.beammp_launcher = beammp_launcher.clone();
+            dashboard.beammp_state = beammp_state.clone();
+        }
         Ok(Self {
             cfg,
             shared,
@@ -558,6 +571,9 @@ impl Agent {
             explicit_public,
             now: 0,
             pending_restart: None,
+            beammp_launcher,
+            beammp_state,
+            beammp_proc: None,
         })
     }
 
@@ -577,6 +593,12 @@ impl Agent {
         dashboard.upload_bps = self.node.upload_bps();
         dashboard.download_bps = self.node.download_bps();
         dashboard.bands = self.node.bands();
+        dashboard.beammp_launcher = self.beammp_launcher.clone();
+        dashboard.beammp_state = if self.connection.is_some() {
+            "game connected".to_string()
+        } else {
+            self.beammp_state.clone()
+        };
         dashboard.public_endpoint = self.public_endpoint.clone();
         dashboard.p2p_udp_endpoint =
             String::from_utf8_lossy(self.node.fast_public_endpoint()).to_string();
@@ -704,6 +726,7 @@ impl Agent {
                 self.apply_nat_report(report);
             }
             self.handle_dashboard_actions();
+            self.poll_beammp();
             if let Some((key, map)) = self.pending_restart.take() {
                 self.restart_with_session(&key, &map);
             }
@@ -849,6 +872,94 @@ impl Agent {
                     self.log(format!("switching session to key '{key}' on {map}"));
                     self.pending_restart = Some((key, map));
                 }
+                web::DashboardAction::LaunchBeamMp => {
+                    self.launch_beammp();
+                }
+            }
+        }
+    }
+
+    fn poll_beammp(&mut self) {
+        let outcome = match self.beammp_proc.as_mut() {
+            Some(child) => child.try_wait(),
+            None => return,
+        };
+        match outcome {
+            Ok(Some(status)) => {
+                self.beammp_proc = None;
+                self.beammp_state = if status.success() {
+                    "exited".to_string()
+                } else {
+                    format!("exited ({status})")
+                };
+            }
+            Ok(None) => {
+                if self.beammp_state == "launched" {
+                    self.beammp_state = "running".to_string();
+                }
+            }
+            Err(error) => {
+                self.beammp_proc = None;
+                self.beammp_state = format!("error: {error}");
+            }
+        }
+    }
+
+    fn launch_beammp(&mut self) {
+        if self.connection.is_some() {
+            self.beammp_state = "game connected".to_string();
+            self.log("BeamMP Launcher is already connected to the game");
+            return;
+        }
+        if self.beammp_proc.is_some() {
+            match self
+                .beammp_proc
+                .as_mut()
+                .and_then(|child| child.try_wait().ok())
+                .flatten()
+            {
+                Some(_) => self.beammp_proc = None,
+                None => {
+                    self.beammp_state = "running".to_string();
+                    self.log("BeamMP Launcher is already running");
+                    return;
+                }
+            }
+        }
+        if self.beammp_launcher.is_empty() {
+            self.beammp_state = "not found".to_string();
+            self.log("cannot launch BeamMP: launcher not found (use --beammp-launcher)");
+            return;
+        }
+        let path = std::path::Path::new(&self.beammp_launcher);
+        let mut command = std::process::Command::new(path);
+        if let Some(parent) = path.parent() {
+            command.current_dir(parent);
+        }
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0000_0008 | 0x0000_0200);
+        }
+        match command.spawn() {
+            Ok(child) => {
+                self.beammp_proc = Some(child);
+                self.beammp_state = "launched".to_string();
+                self.log(format!(
+                    "launched BeamMP Launcher: {}",
+                    self.beammp_launcher
+                ));
+            }
+            Err(error) => {
+                self.beammp_state = format!("error: {error}");
+                self.log(format!(
+                    "failed to launch BeamMP Launcher {}: {error}",
+                    self.beammp_launcher
+                ));
             }
         }
     }
@@ -2153,4 +2264,55 @@ fn open_dashboard(url: &str) {
             .stderr(std::process::Stdio::null())
             .spawn();
     }
+}
+
+fn find_beammp_launcher(configured: Option<&str>) -> String {
+    if let Some(path) = configured {
+        let path = std::path::Path::new(path);
+        if path.is_file() {
+            return path.display().to_string();
+        }
+    }
+    if let Ok(path) = std::env::var("BEAMMP_LAUNCHER") {
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() {
+            return path.display().to_string();
+        }
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("BeamMP-Launcher"));
+            candidates.push(dir.join("BeamMP-Launcher.exe"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = std::path::PathBuf::from(home);
+            candidates.push(home.join(".local/share/BeamMP-Launcher/BeamMP-Launcher"));
+            candidates.push(home.join("BeamMP-Launcher/BeamMP-Launcher"));
+        }
+        candidates.push(std::path::PathBuf::from("/opt/beammo/BeamMP-Launcher"));
+        candidates.push(std::path::PathBuf::from("/usr/local/bin/BeamMP-Launcher"));
+    }
+    #[cfg(windows)]
+    {
+        for var in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
+            if let Some(base) = std::env::var_os(var) {
+                let base = std::path::PathBuf::from(base);
+                candidates.push(base.join("BeamMP-Launcher").join("BeamMP-Launcher.exe"));
+                candidates.push(
+                    base.join("Programs")
+                        .join("BeamMP-Launcher")
+                        .join("BeamMP-Launcher.exe"),
+                );
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
 }

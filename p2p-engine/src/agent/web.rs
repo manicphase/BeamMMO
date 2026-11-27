@@ -27,6 +27,7 @@ pub enum DashboardAction {
     OpenInternet,
     SetBandwidth { upload_bps: u32, download_bps: u32 },
     SwitchSession { key: String, map: String },
+    LaunchBeamMp,
 }
 
 pub type Actions = Arc<Mutex<VecDeque<DashboardAction>>>;
@@ -118,6 +119,8 @@ pub struct Dashboard {
     pub p2p_endpoint: String,
     pub p2p_udp_endpoint: String,
     pub web_url: String,
+    pub beammp_launcher: String,
+    pub beammp_state: String,
     pub public_endpoint: String,
     pub uptime_ms: u64,
     pub cache_path: String,
@@ -180,6 +183,11 @@ impl Dashboard {
             escape_json(&self.p2p_udp_endpoint)
         ));
         out.push_str(&format!("\"web_url\":\"{}\",", escape_json(&self.web_url)));
+        out.push_str(&format!(
+            "\"beammp_launcher\":\"{}\",\"beammp_state\":\"{}\",",
+            escape_json(&self.beammp_launcher),
+            escape_json(&self.beammp_state)
+        ));
         out.push_str(&format!(
             "\"public_endpoint\":\"{}\",",
             escape_json(&self.public_endpoint)
@@ -598,6 +606,31 @@ fn handle_client(
                 head_only,
             )
         }
+        ("POST", "/api/launch/beammp") => {
+            let path = dashboard
+                .lock()
+                .map(|dashboard| dashboard.beammp_launcher.clone())
+                .unwrap_or_default();
+            if path.is_empty() {
+                return respond(
+                    &mut stream,
+                    "409 Conflict",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"BeamMP Launcher not found; set --beammp-launcher"}"#,
+                    head_only,
+                );
+            }
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::LaunchBeamMp);
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
         ("POST", "/api/session") => {
             let key = json_string(&body, "key")
                 .unwrap_or_default()
@@ -791,7 +824,7 @@ a{color:var(--blue)}
   <section class="panel quickstart" id="quickstart">
     <h2>Quick start</h2>
     <div class="quicksteps">
-      <div class="qstep"><span class="num">1</span><div><div class="k">Launch BeamMP</div><div>Start the BeamMP Launcher and let it start BeamNG.drive.</div></div></div>
+      <div class="qstep"><span class="num">1</span><div><div class="k">Launch BeamMP</div><div>Start BeamMP and let it open BeamNG.drive. <button id="launchBeamMpBtn" class="mini" onclick="launchBeamMp()">Launch BeamMP</button> <span id="beammpState" class="sub"></span></div></div></div>
       <div class="qstep"><span class="num">2</span><div><div class="k">Connect</div><div>In BeamMP choose <b>Direct Connect</b> and enter <code id="quickConnect">127.0.0.1:30814</code> <button class="mini" onclick="copyQuickConnect()">Copy</button></div></div></div>
       <div class="qstep"><span class="num">3</span><div><div class="k">Spawn</div><div>Pick a vehicle. The local vehicle count should become <b>1</b>.</div></div></div>
       <div class="qstep"><span class="num">4</span><div><div class="k">Invite</div><div>Share the seed <code id="quickSeed">…</code> and key <code id="quickKey">…</code>, or send the guest package. <button class="mini" onclick="copyQuickInvite()">Copy command</button></div></div></div>
@@ -894,6 +927,21 @@ async function copyText(text, label) {
 
 function copyQuickConnect() { copyText($('quickConnect').textContent, 'Direct Connect address'); }
 function copyQuickInvite() { copyText($('quickInvite').textContent, 'invite command'); }
+
+async function launchBeamMp() {
+  const button = $('launchBeamMpBtn');
+  button.disabled = true;
+  $('quickMsg').textContent = 'Launching BeamMP…';
+  try {
+    const response = await fetch('/api/launch/beammp', {method: 'POST'});
+    if (!response.ok) throw new Error(await response.text());
+    $('quickMsg').textContent = 'BeamMP launch requested.';
+    setTimeout(refresh, 1200);
+  } catch (error) {
+    button.disabled = false;
+    $('quickMsg').textContent = 'Could not launch BeamMP: ' + error.message;
+  }
+}
 
 function initSession(d) {
   const current = levelIdFromMap(d.map) || 'italy';
@@ -1014,6 +1062,12 @@ function render(d) {
   $('quickSeed').textContent = boot.seed || 'not public yet';
   $('quickKey').textContent = boot.key || '';
   $('quickInvite').textContent = boot.command || '';
+  const launcherPath = d.beammp_launcher || '';
+  const launcherState = d.beammp_state || 'not found';
+  const launcherBusy = ['launched','running','game connected'].includes(launcherState);
+  $('launchBeamMpBtn').disabled = !launcherPath || launcherBusy;
+  $('launchBeamMpBtn').title = launcherPath || 'BeamMP Launcher not found; set --beammp-launcher';
+  $('beammpState').textContent = launcherState;
   $('bootAddr').value = boot.seed || '';
   $('bootAddr').placeholder = boot.private ? 'private via hub' : 'not available';
   $('bootCmd').textContent = boot.command || '';

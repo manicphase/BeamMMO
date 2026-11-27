@@ -73,6 +73,8 @@ pub struct AgentConfig {
     pub start_delay_ms: u64,
     /// Open the dashboard in the desktop browser on startup (best effort).
     pub open_dashboard: bool,
+    /// Optional path to the BeamMP Launcher; auto-detected when unset.
+    pub beammp_launcher: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -121,6 +123,7 @@ impl Default for AgentConfig {
             hub_token: None,
             start_delay_ms: 0,
             open_dashboard: true,
+            beammp_launcher: None,
         }
     }
 }
@@ -227,6 +230,7 @@ impl AgentConfig {
                 "--no-web" => cfg.no_web = true,
                 "--no-open-dashboard" => cfg.open_dashboard = false,
                 "--open-dashboard" => cfg.open_dashboard = true,
+                "--beammp-launcher" => cfg.beammp_launcher = Some(value("--beammp-launcher")?),
                 "--no-peer-cache" => cfg.peer_cache = false,
                 "--peer-cache" => {
                     cfg.peer_cache = true;
@@ -384,6 +388,7 @@ OPTIONS:
   --no-web                    Disable the web dashboard.
   --no-open-dashboard         Do not open the dashboard in a browser on startup.
   --open-dashboard            Open the dashboard on startup (default).
+  --beammp-launcher <PATH>    BeamMP Launcher path for the dashboard button.
   --max-peers <N>             Max active peers (default 24).
   --max-players <N>           Max players shown to the game (default 32).
   --upload-bps <BYTES/SEC>    Upload target, split 1/3 per radius (default 262144).

@@ -55,7 +55,10 @@ from a central directory.
 The dashboard opens automatically in the default browser when the agent starts
 on a desktop session. Use `--no-open-dashboard` for headless hosts or VPS seeds.
 The top **Quick start** panel shows the exact Direct Connect address, the current
-seed/key and a copyable invite command.
+seed/key and a copyable invite command. Its **Launch BeamMP** button starts the
+bundled launcher (auto-detected next to the agent, in the standard BeamMP install
+location, or via `--beammp-launcher` / `BEAMMP_LAUNCHER`). The button is disabled
+while BeamMP is already running/connected.
 
 The **Dynamic radii & bandwidth** panel exposes live upload and download targets
 in KiB/s. They are applied without restarting; each direction's target is split
