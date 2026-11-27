@@ -52,6 +52,11 @@ Switching restarts the agent so the new key/map takes effect, and BeamMP
 reconnects to the new level. Public sessions are level-keyed, not discovered
 from a central directory.
 
+The dashboard opens automatically in the default browser when the agent starts
+on a desktop session. Use `--no-open-dashboard` for headless hosts or VPS seeds.
+The top **Quick start** panel shows the exact Direct Connect address, the current
+seed/key and a copyable invite command.
+
 The **Dynamic radii & bandwidth** panel exposes live upload and download targets
 in KiB/s. They are applied without restarting; each direction's target is split
 equally across its three radii. The API endpoints are `POST /api/session` with

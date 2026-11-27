@@ -304,6 +304,9 @@ impl Agent {
         println!("WEB_URL={web_url}");
         if !web_url.is_empty() {
             println!("  dashboard     : {web_url}");
+            if cfg.open_dashboard {
+                open_dashboard(&web_url);
+            }
         }
 
         let (nat_tx, nat_rx) = mpsc::channel();
@@ -866,6 +869,8 @@ impl Agent {
                     | "--bandwidth"
                     | "--download-bps"
                     | "--start-delay-ms"
+                    | "--no-open-dashboard"
+                    | "--open-dashboard"
             );
             if skip {
                 i += 2;
@@ -877,6 +882,8 @@ impl Agent {
                 || arg.starts_with("--bandwidth=")
                 || arg.starts_with("--download-bps=")
                 || arg.starts_with("--start-delay-ms=")
+                || arg.starts_with("--no-open-dashboard=")
+                || arg.starts_with("--open-dashboard=")
             {
                 i += 1;
                 continue;
@@ -892,6 +899,9 @@ impl Agent {
         args.push(self.cfg.upload_bps.to_string());
         args.push("--download-bps".to_string());
         args.push(self.cfg.download_bps.to_string());
+        // The dashboard is already open in the user's browser; don't spawn a
+        // second tab for a session switch.
+        args.push("--no-open-dashboard".to_string());
         #[cfg(windows)]
         {
             args.push("--start-delay-ms".to_string());
@@ -2104,4 +2114,43 @@ fn guess_local_ip() -> String {
         }
     }
     "127.0.0.1".to_string()
+}
+
+/// Best-effort: open the dashboard in the user's desktop browser. On a
+/// headless host (no DISPLAY/WAYLAND_DISPLAY) or a seed-only VPS this is a
+/// no-op instead of an error.
+fn open_dashboard(url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let _ = std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }

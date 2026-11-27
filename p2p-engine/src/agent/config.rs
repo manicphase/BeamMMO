@@ -71,6 +71,8 @@ pub struct AgentConfig {
     /// Internal: delay binding after a dashboard-triggered restart on platforms
     /// without exec(), so the previous process releases its sockets.
     pub start_delay_ms: u64,
+    /// Open the dashboard in the desktop browser on startup (best effort).
+    pub open_dashboard: bool,
 }
 
 impl Default for AgentConfig {
@@ -118,6 +120,7 @@ impl Default for AgentConfig {
             private_mode: false,
             hub_token: None,
             start_delay_ms: 0,
+            open_dashboard: true,
         }
     }
 }
@@ -222,6 +225,8 @@ impl AgentConfig {
                 }
                 "--web-bind" => cfg.web_bind = value("--web-bind")?,
                 "--no-web" => cfg.no_web = true,
+                "--no-open-dashboard" => cfg.open_dashboard = false,
+                "--open-dashboard" => cfg.open_dashboard = true,
                 "--no-peer-cache" => cfg.peer_cache = false,
                 "--peer-cache" => {
                     cfg.peer_cache = true;
@@ -377,6 +382,8 @@ OPTIONS:
   --web-port <PORT>           Dashboard port (default 8420, 0 = ephemeral).
   --web-bind <ADDR>           Dashboard bind address (default 127.0.0.1).
   --no-web                    Disable the web dashboard.
+  --no-open-dashboard         Do not open the dashboard in a browser on startup.
+  --open-dashboard            Open the dashboard on startup (default).
   --max-peers <N>             Max active peers (default 24).
   --max-players <N>           Max players shown to the game (default 32).
   --upload-bps <BYTES/SEC>    Upload target, split 1/3 per radius (default 262144).
