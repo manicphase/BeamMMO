@@ -1,0 +1,413 @@
+use std::env;
+
+use crate::interest::Radii;
+
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    /// Shared session/map key. Peers with different keys never talk.
+    pub key: String,
+    pub name: String,
+    pub role: String,
+    /// BeamNG level, e.g. `/levels/gridmap_v2/info.json`.
+    pub map: String,
+    /// TCP+UDP port the BeamMP launcher connects to (the "server" port).
+    pub game_port: u16,
+    /// TCP port used for peer-to-peer agent traffic. 0 picks an ephemeral port.
+    pub p2p_port: u16,
+    /// UDP port used for the hole-punched fast path. 0 picks an ephemeral port.
+    pub p2p_udp_port: u16,
+    /// Attempt direct UDP hole punching for position data.
+    pub punch: bool,
+    /// Endpoint advertised to other agents, e.g. `192.168.1.5:30815`.
+    pub public_p2p_endpoint: Option<String>,
+    /// P2P endpoint of the seed/host agent.
+    pub seed: Option<String>,
+    /// Extra relay endpoints (usually only needed when a swarm has several
+    /// reachable seeds). The `--seed` endpoint is always used as a relay too.
+    pub relays: Vec<String>,
+    /// Disable NAT fallback relaying entirely.
+    pub no_relay: bool,
+    /// Try to open the P2P ports on the router automatically.
+    pub no_port_forward: bool,
+    pub upnp: bool,
+    pub natpmp: bool,
+    pub stun: bool,
+    pub verbose: bool,
+    /// Local web dashboard port (0 = ephemeral).
+    pub web_port: u16,
+    pub web_bind: String,
+    pub no_web: bool,
+    /// Remember peers across runs so a missing seed does not strand the agent.
+    pub peer_cache: bool,
+    /// Explicit cache file; otherwise a per-session file in the cache dir.
+    pub peer_cache_path: Option<String>,
+    /// Target upload in bytes/sec; split equally between the three upload radii.
+    pub upload_bps: u32,
+    /// Target download in bytes/sec; split equally between the three download radii.
+    pub download_bps: u32,
+    pub max_connections: usize,
+    pub max_players: u32,
+    pub upload_realtime: f32,
+    pub upload_lowfreq: f32,
+    pub upload_gossip: f32,
+    pub download_realtime: f32,
+    pub download_lowfreq: f32,
+    pub download_gossip: f32,
+    /// Enable bandwidth-driven radius growth/shrink.
+    pub band_adaptation: bool,
+    pub band_interval_ms: u64,
+    pub grow_ratio: f32,
+    pub shrink_ratio: f32,
+    pub max_radius: f32,
+    /// Act as the bootstrap seed for the swarm.
+    pub host: bool,
+    /// Run only the swarm node: no local BeamMP/game listener. Useful for a
+    /// public relay seed on a VPS.
+    pub seed_only: bool,
+    /// Hide this peer behind the seed/relay hub; no direct endpoints are shared.
+    pub private_mode: bool,
+    /// Account token accepted by the hub for private mode.
+    pub hub_token: Option<String>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            key: "beam-mmo-default".to_string(),
+            name: "Player".to_string(),
+            role: "USER".to_string(),
+            map: "/levels/gridmap_v2/info.json".to_string(),
+            game_port: 30814,
+            p2p_port: 41255,
+            p2p_udp_port: 59076,
+            punch: true,
+            public_p2p_endpoint: None,
+            seed: None,
+            relays: Vec::new(),
+            no_relay: false,
+            no_port_forward: false,
+            upnp: true,
+            natpmp: true,
+            stun: true,
+            verbose: false,
+            web_port: 8420,
+            web_bind: "127.0.0.1".to_string(),
+            no_web: false,
+            peer_cache: true,
+            peer_cache_path: None,
+            upload_bps: 256 * 1024,
+            download_bps: 1024 * 1024,
+            max_connections: 24,
+            max_players: 32,
+            upload_realtime: 150.0,
+            upload_lowfreq: 650.0,
+            upload_gossip: 1600.0,
+            download_realtime: 150.0,
+            download_lowfreq: 650.0,
+            download_gossip: 1600.0,
+            band_adaptation: true,
+            band_interval_ms: 1_000,
+            grow_ratio: 0.50,
+            shrink_ratio: 1.00,
+            max_radius: 50_000.0,
+            host: false,
+            seed_only: false,
+            private_mode: false,
+            hub_token: None,
+        }
+    }
+}
+
+impl AgentConfig {
+    pub fn upload_radii(&self) -> Radii {
+        Radii::new(
+            self.upload_realtime,
+            self.upload_lowfreq,
+            self.upload_gossip,
+        )
+    }
+
+    pub fn download_radii(&self) -> Radii {
+        Radii::new(
+            self.download_realtime,
+            self.download_lowfreq,
+            self.download_gossip,
+        )
+    }
+
+    pub fn band_config(&self) -> crate::interest::BandConfig {
+        crate::interest::BandConfig {
+            enabled: self.band_adaptation,
+            interval_ms: self.band_interval_ms,
+            grow_ratio: self.grow_ratio,
+            shrink_ratio: self.shrink_ratio,
+            max_radius: self.max_radius,
+        }
+        .sanitized()
+    }
+
+    /// Endpoints we may use as NAT relays. The bootstrap seed is a relay by
+    /// default; `--relay` adds more and `--no-relay` disables the fallback.
+    pub fn relay_endpoints(&self) -> Vec<String> {
+        if self.no_relay {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        if let Some(seed) = &self.seed {
+            out.push(seed.clone());
+        }
+        for relay in &self.relays {
+            if !out.contains(relay) {
+                out.push(relay.clone());
+            }
+        }
+        out.retain(|endpoint| !endpoint.trim().is_empty());
+        out
+    }
+
+    pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Self, String> {
+        let mut cfg = Self {
+            hub_token: env::var("BEAM_HUB_TOKEN")
+                .ok()
+                .filter(|token| !token.trim().is_empty()),
+            ..Self::default()
+        };
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            let mut value = |name: &str| -> Result<String, String> {
+                iter.next()
+                    .ok_or_else(|| format!("{name} requires a value"))
+            };
+            match arg.as_str() {
+                "--key" => cfg.key = value("--key")?,
+                "--name" => cfg.name = value("--name")?,
+                "--role" => cfg.role = value("--role")?,
+                "--map" => cfg.map = value("--map")?,
+                "--port" => {
+                    cfg.game_port = value("--port")?
+                        .parse()
+                        .map_err(|_| "--port must be a number".to_string())?
+                }
+                "--p2p-port" => {
+                    cfg.p2p_port = value("--p2p-port")?
+                        .parse()
+                        .map_err(|_| "--p2p-port must be a number".to_string())?
+                }
+                "--p2p-udp-port" => {
+                    cfg.p2p_udp_port = value("--p2p-udp-port")?
+                        .parse()
+                        .map_err(|_| "--p2p-udp-port must be a number".to_string())?
+                }
+                "--no-punch" => cfg.punch = false,
+                "--private" | "--hide-ip" => cfg.private_mode = true,
+                "--hub-token" => cfg.hub_token = Some(value("--hub-token")?),
+                "--public-endpoint" => cfg.public_p2p_endpoint = Some(value("--public-endpoint")?),
+                "--seed" => cfg.seed = Some(value("--seed")?),
+                "--relay" => cfg.relays.push(value("--relay")?),
+                "--no-relay" => cfg.no_relay = true,
+                "--no-port-forward" => cfg.no_port_forward = true,
+                "--no-upnp" => cfg.upnp = false,
+                "--no-nat-pmp" => cfg.natpmp = false,
+                "--no-stun" => cfg.stun = false,
+                "--verbose" | "-v" => cfg.verbose = true,
+                "--web-port" => {
+                    cfg.web_port = value("--web-port")?
+                        .parse()
+                        .map_err(|_| "--web-port must be a number".to_string())?;
+                    cfg.no_web = false;
+                }
+                "--web-bind" => cfg.web_bind = value("--web-bind")?,
+                "--no-web" => cfg.no_web = true,
+                "--no-peer-cache" => cfg.peer_cache = false,
+                "--peer-cache" => {
+                    cfg.peer_cache = true;
+                    cfg.peer_cache_path = Some(value("--peer-cache")?);
+                }
+                "--bandwidth" | "--upload-bps" => {
+                    cfg.upload_bps = value("--upload-bps")?
+                        .parse()
+                        .map_err(|_| "--upload-bps must be bytes/second".to_string())?
+                }
+                "--download-bps" => {
+                    cfg.download_bps = value("--download-bps")?
+                        .parse()
+                        .map_err(|_| "--download-bps must be bytes/second".to_string())?
+                }
+                "--no-band-adaptation" => cfg.band_adaptation = false,
+                "--band-adaptation" => cfg.band_adaptation = true,
+                "--band-interval-ms" => {
+                    cfg.band_interval_ms = value("--band-interval-ms")?
+                        .parse()
+                        .map_err(|_| "--band-interval-ms must be a number".to_string())?
+                }
+                "--grow-ratio" => {
+                    cfg.grow_ratio = value("--grow-ratio")?
+                        .parse()
+                        .map_err(|_| "--grow-ratio must be a fraction".to_string())?
+                }
+                "--shrink-ratio" => {
+                    cfg.shrink_ratio = value("--shrink-ratio")?
+                        .parse()
+                        .map_err(|_| "--shrink-ratio must be a fraction".to_string())?
+                }
+                "--max-radius" => {
+                    cfg.max_radius = value("--max-radius")?
+                        .parse()
+                        .map_err(|_| "--max-radius must be metres".to_string())?
+                }
+                "--max-peers" => {
+                    cfg.max_connections = value("--max-peers")?
+                        .parse()
+                        .map_err(|_| "--max-peers must be a number".to_string())?
+                }
+                "--max-players" => {
+                    cfg.max_players = value("--max-players")?
+                        .parse()
+                        .map_err(|_| "--max-players must be a number".to_string())?
+                }
+                "--radii" | "--upload-radii" => {
+                    let raw = value("--radii")?;
+                    let (rt, lf, gs) = parse_radii(&raw)?;
+                    cfg.upload_realtime = rt;
+                    cfg.upload_lowfreq = lf;
+                    cfg.upload_gossip = gs;
+                    if arg == "--radii" {
+                        cfg.download_realtime = rt;
+                        cfg.download_lowfreq = lf;
+                        cfg.download_gossip = gs;
+                    }
+                }
+                "--download-radii" => {
+                    let raw = value("--download-radii")?;
+                    let (rt, lf, gs) = parse_radii(&raw)?;
+                    cfg.download_realtime = rt;
+                    cfg.download_lowfreq = lf;
+                    cfg.download_gossip = gs;
+                }
+                "--host" => cfg.host = true,
+                "--seed-only" | "--no-game" => {
+                    cfg.seed_only = true;
+                    cfg.host = true;
+                }
+                "--help" | "-h" => return Err(HELP.to_string()),
+                other => return Err(format!("unknown argument '{other}'")),
+            }
+        }
+        if cfg.map.trim().is_empty() {
+            return Err("--map must not be empty".into());
+        }
+        if cfg.private_mode {
+            if cfg.host || cfg.seed_only {
+                return Err("--private cannot be combined with --host/--seed-only".into());
+            }
+            if cfg.seed.is_none() {
+                return Err("--private requires --seed <hub-p2p-endpoint>".into());
+            }
+            if cfg.no_relay {
+                return Err("--private cannot be combined with --no-relay".into());
+            }
+            // A private peer must never expose a reachable socket or punch a
+            // direct path; everything goes through the hub.
+            cfg.punch = false;
+            cfg.no_port_forward = true;
+            cfg.upnp = false;
+            cfg.natpmp = false;
+            cfg.stun = false;
+        }
+        Ok(cfg)
+    }
+}
+
+fn parse_radii(raw: &str) -> Result<(f32, f32, f32), String> {
+    let mut parts = raw.split(',');
+    let rt = parts.next().and_then(|value| value.trim().parse().ok());
+    let lf = parts.next().and_then(|value| value.trim().parse().ok());
+    let gs = parts.next().and_then(|value| value.trim().parse().ok());
+    match (rt, lf, gs) {
+        (Some(rt), Some(lf), Some(gs)) => Ok((rt, lf, gs)),
+        _ => Err("radii must be realtime,lowfreq,gossip".into()),
+    }
+}
+
+pub const HELP: &str = r#"beam-p2p-agent — run BeamNG.drive through a P2P BeamMP swarm
+
+Every player runs this agent. In BeamNG, open the BeamMP mod's Direct Connect
+screen and connect to 127.0.0.1:<--port> (default 30814). Agents then exchange
+vehicle data directly, using distance bands to decide who gets realtime,
+low-frequency or gossip data. Peers that cannot reach each other directly are
+relayed through the seed.
+
+USAGE:
+  beam-p2p-agent [OPTIONS]
+
+OPTIONS:
+  --key <KEY>                 Session/map key. Must match across the swarm.
+  --name <NAME>               Player name shown in game (default: Player).
+  --role <ROLE>               Player role string (default: USER).
+  --map <MAP>                 BeamNG level, e.g. /levels/gridmap_v2/info.json.
+  --port <PORT>               Game-facing TCP+UDP port (default 30814).
+  --p2p-port <PORT>           P2P TCP port (default 41255; 0 = random).
+  --p2p-udp-port <PORT>       P2P UDP port (default 59076; 0 = random).
+  --no-punch                  Disable direct UDP hole punching (relay only).
+  --public-endpoint <IP:PORT> Endpoint other agents should use to reach you.
+  --seed <IP:PORT>            P2P endpoint of the swarm host's agent.
+  --private, --hide-ip        Hide behind the hub: relay all peer traffic and
+                              advertise no direct endpoint (requires --seed).
+  --hub-token <TOKEN>         Proxy account token (or BEAM_HUB_TOKEN env).
+  --relay <IP:PORT>           Additional relay endpoint (repeatable).
+  --no-relay                  Never fall back to seed relaying for NAT.
+  --no-port-forward           Do not try UPnP/NAT-PMP port mapping.
+  --no-upnp                   Disable UPnP IGD port mapping.
+  --no-nat-pmp                Disable NAT-PMP port mapping.
+  --no-stun                   Disable STUN external-address lookup.
+  --host                      Act as the swarm bootstrap seed.
+  --seed-only, --no-game      Run only the swarm node (public relay seed).
+  --verbose, -v               Log discovered peers and connection changes.
+  --peer-cache <FILE>         Remember peers in FILE for seedless bootstrapping.
+  --no-peer-cache             Do not read/write the peer cache.
+  --web-port <PORT>           Dashboard port (default 8420, 0 = ephemeral).
+  --web-bind <ADDR>           Dashboard bind address (default 127.0.0.1).
+  --no-web                    Disable the web dashboard.
+  --max-peers <N>             Max active peers (default 24).
+  --max-players <N>           Max players shown to the game (default 32).
+  --upload-bps <BYTES/SEC>    Upload target, split 1/3 per radius (default 262144).
+  --download-bps <BYTES/SEC>  Download target, split 1/3 per radius (default 1048576).
+  --bandwidth <BYTES/SEC>     Alias for --upload-bps (backwards compatibility).
+  --radii <RT,LF,GOSSIP>      Initial radii for both directions (default 150,650,1600).
+  --upload-radii <RT,LF,G>    Initial upload radii only.
+  --download-radii <RT,LF,G>  Initial download radii only.
+  --grow-ratio <0..1>         Grow a radius below this share (default 0.5).
+  --shrink-ratio <0..10>      Shrink a radius above this share (default 1.0).
+  --band-interval-ms <MS>     Radius adjustment interval (default 1000).
+  --max-radius <METRES>       Upper bound for adaptive radii (default 50000).
+  --no-band-adaptation        Keep the initial radii fixed (debugging).
+  --band-adaptation           Re-enable adaptive radii after --no-band-adaptation.
+  -h, --help                  Show this help.
+
+EXAMPLES:
+  Host:    beam-p2p-agent --host --name Alice --key mymap --p2p-port 30815
+           -> prints P2P_ENDPOINT=<your-lan-ip>:30815
+  Joiner:  beam-p2p-agent --name Bob --key mymap --seed 192.168.1.5:30815
+
+  Then, in each game: BeamMP -> Direct Connect -> 127.0.0.1:30814.
+  Public relay: beam-p2p-agent --seed-only --key mymap --p2p-port 30815
+
+NOTES:
+  * Run the BeamMP Launcher on the same machine as the agent.
+  * Every player needs the same BeamNG version, map and mods installed; this
+    agent does not distribute mods (BeamMP reports an empty mod list).
+  * Private mode only dials the hub; other players see no endpoint for you.
+    The hub can require an account token for this mode (see beam-p2p-hub).
+  * Upload and download targets are split equally between the realtime,
+    low-frequency and gossip radii. Each band grows when it is well under its
+    one-third share and shrinks to move one player outward when it is over.
+  * Internet play needs the host's P2P TCP port reachable (port-forwarding) or
+    a publicly reachable seed. Joiners behind NAT are relayed by the seed.
+  * The BeamMP Launcher may require a BeamMP login the first time so it can
+    install the client mod; Direct Connect itself is served locally.
+  * The agent never contacts the BeamMP backend; any/empty auth key is accepted.
+"#;
+
+pub fn from_env() -> Result<AgentConfig, String> {
+    AgentConfig::from_args(env::args().skip(1))
+}

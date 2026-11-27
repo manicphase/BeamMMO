@@ -1,0 +1,17 @@
+# Replace hub.example.com with your DNS name.
+# Caddy obtains and renews the TLS certificate automatically.
+hub.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8080
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        -Server
+    }
+
+    log {
+        output file /var/log/caddy/beammo-hub.log
+        format console
+    }
+}

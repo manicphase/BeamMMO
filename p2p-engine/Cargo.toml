@@ -1,0 +1,27 @@
+[package]
+name = "p2p-netcode"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Distance + bandwidth aware peer-to-peer netcode engine for BeamNG (BeamMP-inspired)"
+license = "AGPL-3.0-or-later"
+readme = "README.md"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[lib]
+name = "p2p_netcode"
+path = "src/lib.rs"
+
+[[bin]]
+name = "swarm-demo"
+path = "src/bin/swarm_demo.rs"
+
+[[bin]]
+name = "beam-p2p-agent"
+path = "src/bin/beam_p2p_agent.rs"
+
+[profile.release]
+opt-level = 3
+lto = true

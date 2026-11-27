@@ -1,0 +1,20 @@
+# Rust build artifacts
+p2p-engine/target/
+target/
+
+# Python
+__pycache__/
+*.pyc
+
+# Logs / launcher scratch data
+*.log
+Launcher.cfg
+Resources/
+
+# Public hub local state (accounts, admin token)
+hub-data/
+p2p-engine/hub-data/
+*.token
+
+# Built guest package (contains a host-specific seed/IP)
+dist/

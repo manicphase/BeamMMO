@@ -1,0 +1,33 @@
+[Unit]
+Description=BeamMMO public P2P bootstrap / private-proxy hub
+Documentation=https://github.com/BeamMMO/BeamMMO
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=beammo
+Group=beammo
+WorkingDirectory=/opt/beammo
+EnvironmentFile=/etc/beammo/hub.env
+ExecStart=/opt/beammo/beam-p2p-hub \
+    --p2p-bind 0.0.0.0 \
+    --p2p-port ${HUB_P2P_PORT} \
+    --public-endpoint ${HUB_PUBLIC_ENDPOINT} \
+    --http-bind 127.0.0.1 \
+    --http-port 8080 \
+    --public-url ${HUB_PUBLIC_URL} \
+    --state-dir /var/lib/beammo-hub \
+    --key ${HUB_KEY} \
+    --map ${HUB_MAP}
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/beammo-hub
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,862 @@
+//! Tiny embedded web dashboard.
+//!
+//! A hand-rolled HTTP/1.1 server (no extra dependencies) exposes a live JSON
+//! snapshot and a single-page UI under `/`. It binds to localhost by default;
+//! there is no authentication, so only expose it on other interfaces on a
+//! trusted network.
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use crate::agent::nat::NatReport;
+use crate::interest::{BandSnapshot, Radii};
+use crate::node::NodeStats;
+
+pub type Logs = Arc<Mutex<VecDeque<String>>>;
+const MAX_LOGS: usize = 250;
+
+/// Actions requested from the dashboard and applied by the agent tick loop.
+#[derive(Clone, Debug)]
+pub enum DashboardAction {
+    AddBootstrap(String),
+    OpenInternet,
+}
+
+pub type Actions = Arc<Mutex<VecDeque<DashboardAction>>>;
+
+pub fn new_actions() -> Actions {
+    Arc::new(Mutex::new(VecDeque::new()))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BootstrapInfo {
+    pub tcp: String,
+    pub udp: String,
+    pub seed: String,
+    pub command: String,
+    pub key: String,
+    pub map: String,
+    pub hosting: bool,
+    pub private: bool,
+    pub internet: bool,
+    pub note: String,
+}
+
+pub fn new_logs() -> Logs {
+    Arc::new(Mutex::new(VecDeque::new()))
+}
+
+pub fn push_log(logs: &Logs, message: impl Into<String>) {
+    let mut guard = match logs.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    guard.push_back(message.into());
+    while guard.len() > MAX_LOGS {
+        guard.pop_front();
+    }
+}
+
+pub fn recent_logs(logs: &Logs) -> Vec<String> {
+    logs.lock()
+        .map(|guard| guard.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PeerRow {
+    pub id: String,
+    pub short: String,
+    pub name: String,
+    pub pid: Option<u8>,
+    pub distance: f32,
+    pub tier: String,
+    pub send_tier: String,
+    pub recv_tier: String,
+    pub active: bool,
+    pub connected: bool,
+    pub relayed: bool,
+    pub relay_only: bool,
+    pub fast: bool,
+    pub last_heard_age_s: u64,
+    pub position: [f32; 3],
+    pub udp_endpoint: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VehicleRow {
+    pub vid: u16,
+    pub position: Option<[f32; 3]>,
+    pub spawned: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RemoteRow {
+    pub id: String,
+    pub short: String,
+    pub name: String,
+    pub pid: u8,
+    pub visible: bool,
+    pub vehicles: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Dashboard {
+    pub name: String,
+    pub mode: String,
+    pub peer_id: String,
+    pub session: String,
+    pub map: String,
+    pub game_port: u16,
+    pub p2p_endpoint: String,
+    pub p2p_udp_endpoint: String,
+    pub web_url: String,
+    pub public_endpoint: String,
+    pub uptime_ms: u64,
+    pub cache_path: String,
+    pub cache_loaded: usize,
+    pub relay_hubs: Vec<String>,
+    pub bootstrap: BootstrapInfo,
+    pub nat: NatReport,
+    pub stats: NodeStats,
+    pub upload_radii: Radii,
+    pub download_radii: Radii,
+    pub upload_bps: u32,
+    pub download_bps: u32,
+    pub bands: BandSnapshot,
+    pub peers: Vec<PeerRow>,
+    pub locals: Vec<VehicleRow>,
+    pub remotes: Vec<RemoteRow>,
+    pub logs: Vec<String>,
+}
+
+fn escape_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn num(value: f32) -> String {
+    if value.is_finite() {
+        format!("{value:.2}")
+    } else {
+        "0".to_string()
+    }
+}
+
+impl Dashboard {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(6_144);
+        out.push('{');
+        out.push_str(&format!("\"name\":\"{}\",", escape_json(&self.name)));
+        out.push_str(&format!("\"mode\":\"{}\",", escape_json(&self.mode)));
+        out.push_str(&format!("\"peer_id\":\"{}\",", escape_json(&self.peer_id)));
+        out.push_str(&format!("\"session\":\"{}\",", escape_json(&self.session)));
+        out.push_str(&format!("\"map\":\"{}\",", escape_json(&self.map)));
+        out.push_str(&format!("\"game_port\":{},", self.game_port));
+        out.push_str(&format!(
+            "\"p2p_endpoint\":\"{}\",",
+            escape_json(&self.p2p_endpoint)
+        ));
+        out.push_str(&format!(
+            "\"p2p_udp_endpoint\":\"{}\",",
+            escape_json(&self.p2p_udp_endpoint)
+        ));
+        out.push_str(&format!("\"web_url\":\"{}\",", escape_json(&self.web_url)));
+        out.push_str(&format!(
+            "\"public_endpoint\":\"{}\",",
+            escape_json(&self.public_endpoint)
+        ));
+        let boot = &self.bootstrap;
+        out.push_str(&format!(
+            "\"bootstrap\":{{\"tcp\":\"{}\",\"udp\":\"{}\",\"seed\":\"{}\",\"command\":\"{}\",\"key\":\"{}\",\"map\":\"{}\",\"hosting\":{},\"private\":{},\"internet\":{},\"note\":\"{}\"}},",
+            escape_json(&boot.tcp),
+            escape_json(&boot.udp),
+            escape_json(&boot.seed),
+            escape_json(&boot.command),
+            escape_json(&boot.key),
+            escape_json(&boot.map),
+            boot.hosting,
+            boot.private,
+            boot.internet,
+            escape_json(&boot.note)
+        ));
+        out.push_str(&format!("\"uptime_ms\":{},", self.uptime_ms));
+        out.push_str(&format!(
+            "\"cache_path\":\"{}\",\"cache_loaded\":{},",
+            escape_json(&self.cache_path),
+            self.cache_loaded
+        ));
+        out.push_str("\"relay_hubs\":[");
+        for (index, hub) in self.relay_hubs.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"{}\"", escape_json(hub)));
+        }
+        out.push_str("],");
+        out.push_str(&format!(
+            "\"nat\":{{\"attempted\":{},\"method\":\"{}\",\"external_ip\":{},\"tcp_external_port\":{},\"udp_external_port\":{},\"detail\":\"{}\"}},",
+            self.nat.attempted,
+            escape_json(&self.nat.method),
+            self.nat
+                .external_ip
+                .as_ref()
+                .map(|ip| format!("\"{}\"", escape_json(ip)))
+                .unwrap_or_else(|| "null".to_string()),
+            self.nat
+                .tcp_external_port
+                .map(|port| port.to_string())
+                .unwrap_or_else(|| "null".to_string()),
+            self.nat
+                .udp_external_port
+                .map(|port| port.to_string())
+                .unwrap_or_else(|| "null".to_string()),
+            escape_json(&self.nat.detail)
+        ));
+        let stats = &self.stats;
+        out.push_str(&format!(
+            "\"stats\":{{\"peers_known\":{},\"active\":{},\"realtime\":{},\"lowfreq\":{},\"gossip\":{},\"candidates\":{},\"relayed\":{},\"fast_paths\":{},\"bytes_sent\":{},\"messages_sent\":{},\"bytes_dropped\":{},\"fast_bytes_sent\":{},\"fast_messages_sent\":{},\"last_utilisation\":{},\"bucket_tokens\":{}}},",
+            stats.peers_known,
+            stats.active,
+            stats.realtime,
+            stats.lowfreq,
+            stats.gossip,
+            stats.candidates,
+            stats.relayed,
+            stats.fast_paths,
+            stats.bytes_sent,
+            stats.messages_sent,
+            stats.bytes_dropped,
+            stats.fast_bytes_sent,
+            stats.fast_messages_sent,
+            num(stats.last_utilisation),
+            num(stats.bucket_tokens)
+        ));
+        out.push_str(&format!(
+            "\"upload_radii\":{{\"realtime\":{},\"lowfreq\":{},\"gossip\":{}}},\"download_radii\":{{\"realtime\":{},\"lowfreq\":{},\"gossip\":{}}},\"upload_bps\":{},\"download_bps\":{},",
+            num(self.upload_radii.realtime),
+            num(self.upload_radii.lowfreq),
+            num(self.upload_radii.gossip),
+            num(self.download_radii.realtime),
+            num(self.download_radii.lowfreq),
+            num(self.download_radii.gossip),
+            self.upload_bps,
+            self.download_bps
+        ));
+        out.push_str("\"bands\":{");
+        for (direction, bands) in [
+            ("upload", &self.bands.upload),
+            ("download", &self.bands.download),
+        ] {
+            out.push_str(&format!("\"{direction}\":["));
+            for (index, band) in bands.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "{{\"tier\":\"{}\",\"radius\":{},\"used_bps\":{},\"budget_bps\":{}}}",
+                    escape_json(band.tier.as_str()),
+                    num(band.radius),
+                    num(band.used_bps),
+                    num(band.budget_bps)
+                ));
+            }
+            out.push(']');
+            if direction == "upload" {
+                out.push(',');
+            }
+        }
+        out.push_str("},");
+        out.push_str("\"peers\":[");
+        for (index, peer) in self.peers.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":\"{}\",\"short\":\"{}\",\"name\":\"{}\",\"pid\":{},\"distance\":{},\"tier\":\"{}\",\"send_tier\":\"{}\",\"recv_tier\":\"{}\",\"active\":{},\"connected\":{},\"relayed\":{},\"relay_only\":{},\"fast\":{},\"last_heard_age_s\":{},\"position\":[{},{},{}],\"udp_endpoint\":\"{}\"}}",
+                escape_json(&peer.id),
+                escape_json(&peer.short),
+                escape_json(&peer.name),
+                peer.pid
+                    .map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "null".to_string()),
+                num(peer.distance),
+                escape_json(&peer.tier),
+                escape_json(&peer.send_tier),
+                escape_json(&peer.recv_tier),
+                peer.active,
+                peer.connected,
+                peer.relayed,
+                peer.relay_only,
+                peer.fast,
+                peer.last_heard_age_s,
+                num(peer.position[0]),
+                num(peer.position[1]),
+                num(peer.position[2]),
+                escape_json(&peer.udp_endpoint)
+            ));
+        }
+        out.push(']');
+        out.push_str(",\"locals\":[");
+        for (index, vehicle) in self.locals.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"vid\":{},\"spawned\":{},\"position\":{}}}",
+                vehicle.vid,
+                vehicle.spawned,
+                vehicle
+                    .position
+                    .map(|position| format!(
+                        "[{},{},{}]",
+                        num(position[0]),
+                        num(position[1]),
+                        num(position[2])
+                    ))
+                    .unwrap_or_else(|| "null".to_string())
+            ));
+        }
+        out.push(']');
+        out.push_str(",\"remotes\":[");
+        for (index, remote) in self.remotes.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":\"{}\",\"short\":\"{}\",\"name\":\"{}\",\"pid\":{},\"visible\":{},\"vehicles\":{}}}",
+                escape_json(&remote.id),
+                escape_json(&remote.short),
+                escape_json(&remote.name),
+                remote.pid,
+                remote.visible,
+                remote.vehicles
+            ));
+        }
+        out.push(']');
+        out.push_str(",\"logs\":[");
+        for (index, line) in self.logs.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&escape_json(line));
+            out.push('"');
+        }
+        out.push(']');
+        out.push('}');
+        out
+    }
+}
+
+/// Start the dashboard server. Returns the bound address, or `None` if the
+/// port could not be bound (the agent keeps running either way).
+pub fn start(
+    bind: &str,
+    port: u16,
+    dashboard: Arc<Mutex<Dashboard>>,
+    actions: Actions,
+) -> Option<SocketAddr> {
+    let listener = match TcpListener::bind((bind, port)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("[web] dashboard disabled: could not bind {bind}:{port}: {error}");
+            return None;
+        }
+    };
+    let address = listener.local_addr().ok()?;
+    thread::spawn(move || {
+        let inflight = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
+            if inflight.load(Ordering::Relaxed) >= 16 {
+                let _ = stream.shutdown(Shutdown::Both);
+                continue;
+            }
+            inflight.fetch_add(1, Ordering::Relaxed);
+            let dashboard = dashboard.clone();
+            let actions = actions.clone();
+            let inflight = inflight.clone();
+            thread::spawn(move || {
+                let _ = handle_client(stream, dashboard, actions);
+                inflight.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    });
+    Some(address)
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    dashboard: Arc<Mutex<Dashboard>>,
+    actions: Actions,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_nodelay(true);
+
+    let mut request = Vec::with_capacity(4096);
+    let mut buffer = [0u8; 4096];
+    let header_end = loop {
+        if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index;
+        }
+        if request.len() > 16 * 1024 {
+            return Ok(());
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => request.extend_from_slice(&buffer[..n]),
+            Err(ref error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(())
+            }
+            Err(_) => return Ok(()),
+        }
+    };
+    let header = String::from_utf8_lossy(&request[..header_end]).to_string();
+    let mut lines = header.lines();
+    let mut parts = lines.next().unwrap_or_default().split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts
+        .next()
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_string();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0).min(4096);
+            }
+        }
+    }
+    let mut body = request[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&buffer[..n]),
+            Err(_) => break,
+        }
+    }
+    body.truncate(content_length);
+    let head_only = method == "HEAD";
+
+    match (method.as_str(), path.as_str()) {
+        ("GET" | "HEAD", "/") | ("GET" | "HEAD", "/index.html") => respond(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE.as_bytes(),
+            head_only,
+        ),
+        ("GET" | "HEAD", "/api/status") => {
+            let body = dashboard
+                .lock()
+                .map(|dashboard| dashboard.to_json())
+                .unwrap_or_else(|_| "{}".to_string());
+            respond(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+                head_only,
+            )
+        }
+        ("GET" | "HEAD", "/healthz") => respond(
+            &mut stream,
+            "200 OK",
+            "text/plain; charset=utf-8",
+            b"ok\n",
+            head_only,
+        ),
+        ("POST", "/api/bootstrap") => {
+            let address =
+                json_string(&body, "address").and_then(|address| clean_bootstrap_address(&address));
+            let is_private = dashboard
+                .lock()
+                .map(|dashboard| dashboard.bootstrap.private)
+                .unwrap_or(false);
+            let Some(address) = address else {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"expected {\"address\":\"host:port\"}"}"#,
+                    head_only,
+                );
+            };
+            if is_private {
+                return respond(
+                    &mut stream,
+                    "409 Conflict",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"private mode cannot dial arbitrary bootstraps; use the hub"}"#,
+                    head_only,
+                );
+            }
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::AddBootstrap(address.clone()));
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
+        ("POST", "/api/host/open") => {
+            let is_private = dashboard
+                .lock()
+                .map(|dashboard| dashboard.bootstrap.private)
+                .unwrap_or(false);
+            if is_private {
+                return respond(
+                    &mut stream,
+                    "409 Conflict",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"private mode has no public endpoint"}"#,
+                    head_only,
+                );
+            }
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::OpenInternet);
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
+        ("GET" | "HEAD", _) => respond(
+            &mut stream,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found\n",
+            head_only,
+        ),
+        _ => respond(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            b"method not allowed\n",
+            head_only,
+        ),
+    }
+}
+
+fn clean_bootstrap_address(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix("--seed").unwrap_or(raw).trim();
+    let address = raw.split_whitespace().next()?;
+    if address.is_empty() || !address.contains(':') || address.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(address.to_string())
+}
+
+fn json_string(body: &[u8], key: &str) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+const PAGE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BeamMMO</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--text:#e6edf3;--dim:#8b949e;--green:#3fb950;--blue:#58a6ff;--orange:#d29922;--red:#f85149}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{padding:18px 22px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:14px;align-items:baseline}
+h1{font-size:19px;margin:0;letter-spacing:.4px}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);margin:0 0 10px}
+.badge{border:1px solid var(--line);border-radius:999px;padding:2px 9px;color:var(--dim);font-size:12px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green);margin-right:6px}
+.dot.stale{background:var(--red)}
+main{padding:18px 22px;display:grid;gap:18px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:11px 13px}
+.card .k{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.8px}
+.card .v{font-size:18px;margin-top:4px;word-break:break-all}
+.card .s{color:var(--dim);font-size:11px;margin-top:2px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:13px 14px;overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:12.5px;min-width:720px}
+th,td{text-align:left;padding:6px 9px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--dim);font-weight:500;text-transform:uppercase;font-size:10.5px;letter-spacing:.7px}
+tr:last-child td{border-bottom:0}
+.ok{color:var(--green)}.no{color:var(--dim)}.warn{color:var(--orange)}.bad{color:var(--red)}.blue{color:var(--blue)}
+.tag{border-radius:4px;padding:1px 6px;font-size:11px;border:1px solid var(--line)}
+.log{white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;color:#c9d1d9;font-size:12px;line-height:1.5}
+.grid2{display:grid;grid-template-columns:1.25fr .75fr;gap:18px}
+@media(max-width:900px){.grid2{grid-template-columns:1fr}}
+.sub{color:var(--dim);font-size:12px;margin-top:4px}
+.bandtitle{display:flex;justify-content:space-between;align-items:baseline;margin:2px 0 8px;font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.8px}
+.bandtitle b{color:var(--text);font-weight:600;text-transform:none;letter-spacing:0}
+.bar{height:5px;border-radius:3px;background:var(--line);overflow:hidden;min-width:90px}
+.bar > i{display:block;height:100%;background:var(--green)}
+.bar > i.over{background:var(--orange)}
+.panel .k{font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:var(--dim);margin:4px 0 6px}
+#bootCmd{min-height:20px}
+#bootMsg{min-height:18px}
+</style>
+</head>
+<body>
+<header>
+  <h1>BeamMMO</h1>
+  <span class="badge" id="name">…</span>
+  <span class="badge" id="mode">…</span>
+  <span class="badge" id="uptime">…</span>
+  <span class="badge"><span class="dot" id="live"></span><span id="liveText">connecting</span></span>
+</header>
+<main>
+  <section class="cards" id="cards"></section>
+  <section class="panel" id="bootstrapPanel">
+    <h2>Bootstrap &amp; internet</h2>
+    <div class="grid2">
+      <div>
+        <div class="k">Your bootstrap address</div>
+        <div class="row"><input id="bootAddr" readonly placeholder="not available"><button onclick="copyBootstrap()">Copy</button></div>
+        <small id="bootNote" class="muted"></small>
+        <pre id="bootCmd"></pre>
+      </div>
+      <div>
+        <div class="k">Connect to another bootstrap</div>
+        <div class="row"><input id="bootInput" placeholder="host:port"><button onclick="addBootstrap()">Connect</button></div>
+        <small class="muted">Paste the P2P seed address another player shared with you.</small>
+        <div class="k" style="margin-top:14px">Public hosting</div>
+        <div class="row"><button id="openBtn" onclick="openInternet()">Open to internet</button><span id="hostState" class="muted"></span></div>
+        <small class="muted">Enables bootstrap/relay and asks your router (UPnP/NAT-PMP) to forward the P2P port. This exposes the agent to the internet.</small>
+        <div id="bootMsg" class="sub"></div>
+      </div>
+    </div>
+  </section>
+  <section class="grid2">
+    <div class="panel"><h2>Peers</h2><div style="overflow:auto"><table id="peers"></table></div></div>
+    <div class="panel"><h2>Session</h2><div id="session" class="sub"></div><h2 style="margin-top:14px">Vehicles</h2><div id="vehicles" class="sub"></div></div>
+  </section>
+  <section class="panel"><h2>Dynamic radii &amp; bandwidth</h2><div id="bands"></div></section>
+  <section class="grid2">
+    <div class="panel"><h2>Player roster</h2><div style="overflow:auto"><table id="remotes"></table></div></div>
+    <div class="panel"><h2>Router / NAT</h2><div id="nat" class="sub"></div></div>
+  </section>
+  <section class="panel"><h2>Recent events</h2><div id="log" class="log"></div></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtBytes = n => { n=Number(n)||0; if(n<1024) return n+' B'; if(n<1048576) return (n/1024).toFixed(1)+' KiB'; return (n/1048576).toFixed(1)+' MiB'; };
+const fmtDur = ms => { ms=Number(ms)||0; const s=Math.floor(ms/1000); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=s%60; return (h?h+'h ':'')+(h||m?m+'m ':'')+sec+'s'; };
+const fmtPct = v => (Number(v||0)*100).toFixed(0)+'%';
+const cls = (ok, yes='ok', no='no') => ok ? yes : no;
+let lastLogLength = 0;
+
+function card(k, v, s='') { return `<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div><div class="s">${esc(s)}</div></div>`; }
+
+function render(d) {
+  $('name').textContent = d.name;
+  $('mode').textContent = d.mode;
+  $('uptime').textContent = 'up ' + fmtDur(d.uptime_ms);
+  const st = d.stats;
+  $('cards').innerHTML = [
+    card('Peers', st.peers_known, `${st.active} active · ${st.candidates} candidates`),
+    card('Realtime', st.realtime, `low ${st.lowfreq} · gossip ${st.gossip}`),
+    card('Relayed', st.relayed, 'via seed'),
+    card('UDP fast paths', st.fast_paths, `<span class="blue">${st.fast_messages_sent}</span> datagrams`),
+    card('Upload target', fmtBytes(d.upload_bps)+'/s', 'one third per radius'),
+    card('Download target', fmtBytes(d.download_bps)+'/s', 'one third per radius'),
+    card('Uplink', fmtPct(st.last_utilisation), `${fmtBytes(st.bytes_sent)} sent`),
+    card('Dropped', fmtBytes(st.bytes_dropped), 'under bandwidth pressure'),
+  ].join('');
+
+  $('session').innerHTML = [
+    ['Player', d.name], ['Peer id', d.peer_id], ['Session', d.session], ['Map', d.map],
+    ['Mode', d.public_endpoint ? 'direct' : 'private via ' + ((d.relay_hubs||[])[0] || 'hub')],
+    ['Game port', d.game_port], ['P2P TCP', d.p2p_endpoint], ['P2P UDP', d.p2p_udp_endpoint || 'disabled'],
+    ['Public', d.public_endpoint], ['Relay hubs', (d.relay_hubs||[]).join(', ') || 'direct only'],
+    ['Upload radii', `${Math.round(d.upload_radii.realtime)} / ${Math.round(d.upload_radii.lowfreq)} / ${Math.round(d.upload_radii.gossip)} m`],
+    ['Download radii', `${Math.round(d.download_radii.realtime)} / ${Math.round(d.download_radii.lowfreq)} / ${Math.round(d.download_radii.gossip)} m`],
+    ['Cache', d.cache_path ? `${d.cache_path} (${d.cache_loaded} loaded)` : 'disabled'],
+  ].map(([k,v]) => `<div><span style="color:var(--dim)">${esc(k)}:</span> ${esc(v)}</div>`).join('');
+
+  const bandTable = (label, bands, radii) => `<div class="bandtitle"><span>${label}</span><b>${Math.round(radii.realtime)} / ${Math.round(radii.lowfreq)} / ${Math.round(radii.gossip)} m</b></div>
+    <table style="min-width:520px"><tr><th>Radius</th><th>Limit</th><th>Used</th><th>Utilisation</th></tr>` +
+    (bands||[]).map(b => { const pct = b.budget_bps>0 ? Math.min(100, (b.used_bps/b.budget_bps)*100) : 0; return `<tr>
+      <td><span class="tag">${esc(b.tier)}</span> ${Number(b.radius).toFixed(0)} m</td>
+      <td>${(Number(b.budget_bps)/1024).toFixed(1)} KiB/s</td>
+      <td>${(Number(b.used_bps)/1024).toFixed(1)} KiB/s</td>
+      <td><div class="bar"><i class="${b.used_bps>b.budget_bps?'over':''}" style="width:${pct}%"></i></div></td>
+    </tr>`; }).join('') + `</table>`;
+  $('bands').innerHTML = bandTable('Upload', d.bands.upload, d.upload_radii) + '<div style="height:12px"></div>' + bandTable('Download', d.bands.download, d.download_radii);
+
+  const boot = d.bootstrap || {};
+  $('bootAddr').value = boot.seed || '';
+  $('bootAddr').placeholder = boot.private ? 'private via hub' : 'not available';
+  $('bootCmd').textContent = boot.command || '';
+  $('bootNote').textContent = boot.note || '';
+  $('bootNote').className = boot.internet ? 'sub ok' : 'sub muted';
+  $('hostState').textContent = boot.private ? 'private via hub' : (boot.hosting ? (boot.internet ? 'public' : 'hosting on LAN') : 'not hosting');
+  $('openBtn').disabled = !!boot.private || !!boot.internet;
+  $('openBtn').textContent = boot.internet ? 'Public' : (boot.hosting ? 'Try public mapping' : 'Open to internet');
+
+  $('vehicles').innerHTML = (d.locals||[]).length
+    ? d.locals.map(v => `<div>vid ${esc(v.vid)} ${v.spawned?'<span class="ok">(spawned)</span>':'<span class="warn">(position only)</span>'} ${v.position?'@ '+v.position.map(x=>Number(x).toFixed(1)).join(', '):''}</div>`).join('')
+    : '<div class="no">No local vehicles yet</div>';
+
+  $('peers').innerHTML = `<tr><th>Peer</th><th>Dist</th><th>Send</th><th>Recv</th><th>Active</th><th>Path</th><th>Age</th><th>Position</th></tr>` +
+    ((d.peers||[]).length ? d.peers.map(p => `<tr>
+      <td title="${esc(p.id)}">${esc(p.name || p.short)}${p.pid!==null?` <span class="no">pid ${esc(p.pid)}</span>`:''}</td>
+      <td>${Number(p.distance).toFixed(1)} m</td>
+      <td><span class="tag ${p.send_tier==='realtime'?'blue':''}">${esc(p.send_tier)}</span></td>
+      <td><span class="tag ${p.recv_tier==='realtime'?'blue':''}">${esc(p.recv_tier)}</span></td>
+      <td class="${cls(p.active)}">${p.active?'yes':'no'}</td>
+      <td>${p.relay_only?'<span class="warn">hidden</span>':(p.fast?'<span class="ok">udp</span>':(p.relayed?'<span class="warn">relay</span>':'<span class="no">tcp</span>'))}</td>
+      <td>${esc(p.last_heard_age_s)}s</td>
+      <td>${p.position.map(x=>Number(x).toFixed(1)).join(', ')}</td>
+    </tr>`).join('') : `<tr><td colspan="7" class="no">No peers yet</td></tr>`);
+
+  $('remotes').innerHTML = `<tr><th>Player</th><th>pid</th><th>Vehicles</th><th>Visible</th></tr>` +
+    ((d.remotes||[]).length ? d.remotes.map(r => `<tr><td title="${esc(r.id)}">${esc(r.name)}</td><td>${esc(r.pid)}</td><td>${esc(r.vehicles)}</td><td class="${cls(r.visible)}">${r.visible?'yes':'no'}</td></tr>`).join('') : `<tr><td colspan="4" class="no">No remote players</td></tr>`);
+
+  const nat = d.nat || {};
+  const ext = nat.external_ip ? `${nat.external_ip}${nat.tcp_external_port?':'+nat.tcp_external_port:''}` : 'not discovered';
+  $('nat').innerHTML = [
+    ['Method', nat.method || 'none'],
+    ['External', ext],
+    ['TCP mapping', nat.tcp_external_port ? `<span class="ok">port ${nat.tcp_external_port}</span>` : '<span class="no">none</span>'],
+    ['UDP mapping', nat.udp_external_port ? `<span class="ok">port ${nat.udp_external_port}</span>` : '<span class="no">none</span>'],
+    ['Detail', nat.detail || ''],
+    ['Web UI', d.web_url],
+  ].map(([k,v]) => `<div><span style="color:var(--dim)">${esc(k)}:</span> ${v}</div>`).join('');
+
+  const log = $('log');
+  const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+  log.textContent = (d.logs||[]).slice(-200).join('\n');
+  if (atBottom || (d.logs||[]).length !== lastLogLength) log.scrollTop = log.scrollHeight;
+  lastLogLength = (d.logs||[]).length;
+
+  $('live').className = 'dot';
+  $('liveText').textContent = 'live · ' + new Date().toLocaleTimeString();
+}
+
+async function refresh() {
+  try {
+    const response = await fetch('/api/status', {cache: 'no-store'});
+    if (!response.ok) throw new Error(response.status);
+    render(await response.json());
+  } catch (error) {
+    $('live').className = 'dot stale';
+    $('liveText').textContent = 'disconnected';
+  }
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_escaping_is_safe() {
+        let dashboard = Dashboard {
+            name: "a\"b\\c\n".into(),
+            ..Dashboard::default()
+        };
+        let json = dashboard.to_json();
+        assert!(json.contains(r#""name":"a\"b\\c\n""#));
+        assert!(!json.contains('\n'));
+    }
+
+    #[test]
+    fn dashboard_json_contains_key_sections() {
+        let dashboard = Dashboard {
+            name: "Alice".into(),
+            mode: "host".into(),
+            stats: NodeStats {
+                peers_known: 3,
+                active: 2,
+                ..NodeStats::default()
+            },
+            ..Dashboard::default()
+        };
+        let json = dashboard.to_json();
+        for key in [
+            "\"name\":\"Alice\"",
+            "\"peers_known\":3",
+            "\"peers\":[",
+            "\"logs\":[",
+        ] {
+            assert!(json.contains(key), "missing {key} in {json}");
+        }
+    }
+}

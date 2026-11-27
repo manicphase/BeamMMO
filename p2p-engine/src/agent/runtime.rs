@@ -1,0 +1,2012 @@
+//! BeamMP bridge runtime.
+//!
+//! The BeamMP Launcher thinks it is talking to a normal BeamMP server on
+//! `127.0.0.1:<game_port>`. This runtime implements that handshake and then
+//! translates the game's local player/vehicle ids into P2P application messages
+//! exchanged with other agents.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::agent::app::{AppMsg, PositionState, VehicleSpawn};
+use crate::agent::beam;
+use crate::agent::config::AgentConfig;
+use crate::agent::nat::{self, ForwardRequest, NatReport};
+use crate::agent::peers;
+use crate::agent::web::{self, Dashboard, PeerRow, RemoteRow, VehicleRow};
+use crate::identity::{session_id, PeerId};
+use crate::interest::Tier;
+use crate::math::Vec3;
+use crate::node::{Node, NodeConfig, NodeEvent};
+use crate::protocol::PeerDescriptor;
+use crate::transport::{TcpTransport, UdpTransport};
+
+const LOCAL_PID: u8 = 0;
+static MAGIC_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub fn run(cfg: AgentConfig) -> Result<(), String> {
+    Agent::start(cfg)?.run()
+}
+
+struct Shared {
+    cfg: AgentConfig,
+    /// The active launcher connection: a monotonically increasing id plus the
+    /// socket. The id prevents a stale connection thread from clearing a newer
+    /// launcher's writer when it finally exits.
+    writer: Mutex<Option<(u64, TcpStream)>>,
+    magic: Mutex<Option<Vec<u8>>>,
+    next_connection: AtomicU64,
+    /// Player count for the launcher's server-info reply.
+    players: AtomicU32,
+    /// Latest automatic port-forwarding result (for the web UI).
+    nat: Mutex<NatReport>,
+    tx: Sender<GameEvent>,
+}
+
+enum GameEvent {
+    HandshakeDone(u64),
+    Packet(Vec<u8>),
+    LauncherGone(u64),
+}
+
+struct RemoteVehicle {
+    car: Option<String>,
+    position: Option<String>,
+    injected: bool,
+}
+
+struct RemotePlayer {
+    pid: u8,
+    name: String,
+    role: String,
+    visible: bool,
+    announced: bool,
+    vehicles: HashMap<u16, RemoteVehicle>,
+}
+
+struct Agent {
+    cfg: AgentConfig,
+    shared: Arc<Shared>,
+    rx: Receiver<GameEvent>,
+    node: Node,
+    local_spawns: HashMap<u16, String>,
+    local_positions: HashMap<u16, String>,
+    remotes: HashMap<PeerId, RemotePlayer>,
+    pending_positions: HashMap<(PeerId, u16), String>,
+    next_pid: u8,
+    next_vid: u16,
+    ready: bool,
+    /// Id of the currently active launcher connection, if any.
+    connection: Option<u64>,
+    /// Remaining port-forwarding reports from the background thread.
+    nat_rx: Receiver<NatReport>,
+    /// Request another public port-mapping attempt.
+    nat_cmd_tx: mpsc::Sender<ForwardRequest>,
+    nat_pending: bool,
+    nat_reported: bool,
+    /// Where to persist the known-peer cache, if enabled.
+    cache_path: Option<PathBuf>,
+    last_cache_save: u64,
+    cache_loaded: usize,
+    dashboard: Arc<Mutex<Dashboard>>,
+    actions: web::Actions,
+    logs: web::Logs,
+    public_endpoint: String,
+    lan_ip: String,
+    p2p_port: u16,
+    fast_udp_port: u16,
+    explicit_public: bool,
+    now: u64,
+}
+
+impl Agent {
+    fn start(cfg: AgentConfig) -> Result<Self, String> {
+        // A seed-only agent exists purely to bootstrap/relay for other players;
+        // it does not need (and should not occupy) a game-facing port.
+        let game = if cfg.seed_only {
+            None
+        } else {
+            let listener = TcpListener::bind(("127.0.0.1", cfg.game_port))
+                .map_err(|e| format!("failed to bind game TCP port {}: {e}", cfg.game_port))?;
+            let game_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            let udp = UdpSocket::bind(("127.0.0.1", game_port))
+                .map_err(|e| format!("failed to bind game UDP port {game_port}: {e}"))?;
+            Some((listener, udp, game_port))
+        };
+        let game_port = game
+            .as_ref()
+            .map(|(_, _, port)| *port)
+            .unwrap_or(cfg.game_port);
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let peer_id = PeerId::from_seed(format!("{}|{}|{}", cfg.name, game_port, nonce).as_bytes());
+        let p2p_bind_addr = if cfg.private_mode {
+            // Private peers never accept direct connections; the only socket
+            // they need is the outbound one to the hub.
+            format!("127.0.0.1:{}", cfg.p2p_port)
+        } else {
+            format!("0.0.0.0:{}", cfg.p2p_port)
+        };
+        let mut transport = TcpTransport::bind(&p2p_bind_addr, peer_id)
+            .map_err(|e| format!("failed to bind P2P TCP port {}: {e}", cfg.p2p_port))?;
+        let p2p_port = transport.local_addr().map_err(|e| e.to_string())?.port();
+        let lan_ip = guess_local_ip();
+        let public_endpoint = if cfg.private_mode {
+            String::new()
+        } else {
+            match cfg.public_p2p_endpoint.clone() {
+                Some(endpoint) if endpoint.ends_with(":0") => {
+                    format!("{}:{}", &endpoint[..endpoint.len() - 2], p2p_port)
+                }
+                Some(endpoint) => endpoint,
+                None => format!("{lan_ip}:{p2p_port}"),
+            }
+        };
+        transport.set_public_endpoint(public_endpoint.clone().into_bytes());
+
+        let full_key = format!("{}|{}", cfg.key, cfg.map);
+        let session = session_id(&full_key);
+        let mut node_config = NodeConfig::new(session);
+        node_config.upload_radii = cfg.upload_radii();
+        node_config.download_radii = cfg.download_radii();
+        node_config.upload_bps = cfg.upload_bps;
+        node_config.download_bps = cfg.download_bps;
+        node_config.band = cfg.band_config();
+        node_config.max_connections = cfg.max_connections;
+        node_config.advertise_as_bootstrap = cfg.host || cfg.seed_only;
+        node_config.bootstrap_seeds = cfg
+            .seed
+            .clone()
+            .map(|s| s.into_bytes())
+            .into_iter()
+            .collect();
+        // A host forwards relayed frames for NATed joiners. Every non-host uses
+        // its seed (plus any --relay endpoints) as its relay path.
+        node_config.relay_for_others = cfg.host || cfg.seed_only;
+        node_config.relay_via = cfg
+            .relay_endpoints()
+            .into_iter()
+            .map(|s| s.into_bytes())
+            .collect();
+        node_config.private_mode = cfg.private_mode;
+
+        let mut node = Node::new(peer_id, node_config, Box::new(transport));
+        node.set_position(Vec3::ZERO);
+        if let Some(token) = &cfg.hub_token {
+            node.set_hub_token(token.clone());
+        }
+
+        let mut fast_udp_port = 0u16;
+        if cfg.punch && !cfg.private_mode {
+            match UdpTransport::bind(&format!("0.0.0.0:{}", cfg.p2p_udp_port), peer_id) {
+                Ok(mut udp) => {
+                    fast_udp_port = udp.local_addr().map(|a| a.port()).unwrap_or(0);
+                    // Bind to all interfaces but advertise a reachable address;
+                    // the seed later replaces this with the NAT-observed one.
+                    let advertised = format!("{lan_ip}:{fast_udp_port}");
+                    udp.set_public_endpoint(advertised.clone().into_bytes());
+                    node.attach_fast_transport(Box::new(udp));
+                    println!("P2P_UDP_ENDPOINT={advertised}");
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[p2p] UDP fast path disabled (port {}): {error}",
+                        cfg.p2p_udp_port
+                    );
+                }
+            }
+        }
+
+        let mut cache_path: Option<PathBuf> = None;
+        let mut cache_loaded = 0usize;
+        if cfg.peer_cache {
+            let path = cfg
+                .peer_cache_path
+                .clone()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| peers::default_path(session));
+            let entries = peers::load(&path, session);
+            for entry in &entries {
+                node.remember_peer(entry.descriptor.clone(), 0, entry.bootstrap);
+            }
+            cache_loaded = entries.len();
+            println!(
+                "PEER_CACHE={} ({cache_loaded} remembered peer(s))",
+                path.display()
+            );
+            cache_path = Some(path);
+        }
+
+        let logs = web::new_logs();
+        let mode = if cfg.seed_only {
+            "seed-only".to_string()
+        } else if cfg.host {
+            "bootstrap host".to_string()
+        } else if cfg.private_mode {
+            "private proxy".to_string()
+        } else if cfg.seed.is_some() {
+            "joiner".to_string()
+        } else {
+            "standalone".to_string()
+        };
+        let dashboard = Arc::new(Mutex::new(Dashboard {
+            name: beam::sanitize_name(&cfg.name),
+            mode: mode.clone(),
+            peer_id: peer_hex(peer_id),
+            session: format!("{session:#x}"),
+            map: cfg.map.clone(),
+            game_port: if cfg.seed_only { 0 } else { game_port },
+            p2p_endpoint: public_endpoint.clone(),
+            p2p_udp_endpoint: if fast_udp_port > 0 {
+                format!("{lan_ip}:{fast_udp_port}")
+            } else {
+                String::new()
+            },
+            public_endpoint: public_endpoint.clone(),
+            cache_path: cache_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            cache_loaded,
+            relay_hubs: cfg.relay_endpoints(),
+            upload_radii: cfg.upload_radii(),
+            download_radii: cfg.download_radii(),
+            upload_bps: cfg.upload_bps,
+            download_bps: cfg.download_bps,
+            ..Dashboard::default()
+        }));
+
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            cfg: cfg.clone(),
+            writer: Mutex::new(None),
+            magic: Mutex::new(None),
+            next_connection: AtomicU64::new(0),
+            players: AtomicU32::new(1),
+            nat: Mutex::new(NatReport::default()),
+            tx,
+        });
+
+        let actions = web::new_actions();
+        let mut web_url = String::new();
+        if !cfg.no_web {
+            if let Some(address) = web::start(
+                &cfg.web_bind,
+                cfg.web_port,
+                dashboard.clone(),
+                actions.clone(),
+            ) {
+                let host = if address.ip().is_unspecified() {
+                    lan_ip.clone()
+                } else {
+                    address.ip().to_string()
+                };
+                web_url = format!("http://{host}:{}/", address.port());
+            }
+        }
+        if let Ok(mut dashboard) = dashboard.lock() {
+            dashboard.web_url = web_url.clone();
+        }
+        println!("WEB_URL={web_url}");
+        if !web_url.is_empty() {
+            println!("  dashboard     : {web_url}");
+        }
+
+        let (nat_tx, nat_rx) = mpsc::channel();
+        let (nat_cmd_tx, nat_cmd_rx) = mpsc::channel::<ForwardRequest>();
+        let nat_attempted =
+            !cfg.private_mode && !cfg.no_port_forward && cfg.public_p2p_endpoint.is_none();
+        if cfg.private_mode {
+            let report = NatReport {
+                attempted: false,
+                method: "private".to_string(),
+                detail: format!(
+                    "relay-only via {} (no public endpoint)",
+                    cfg.seed.as_deref().unwrap_or("?")
+                ),
+                ..NatReport::default()
+            };
+            if let Ok(mut nat) = shared.nat.lock() {
+                *nat = report.clone();
+            }
+            if let Ok(mut dashboard) = dashboard.lock() {
+                dashboard.nat = report;
+            }
+        }
+        if nat_attempted {
+            let probing = NatReport {
+                attempted: true,
+                method: "probing".to_string(),
+                detail: "UPnP/NAT-PMP discovery in progress".to_string(),
+                ..NatReport::default()
+            };
+            if let Ok(mut nat) = shared.nat.lock() {
+                *nat = probing.clone();
+            }
+            if let Ok(mut dashboard) = dashboard.lock() {
+                dashboard.nat = probing;
+            }
+        }
+        let mut nat_pending = false;
+        if nat_attempted {
+            if let Ok(lan_ipv4) = lan_ip.parse() {
+                let request = ForwardRequest {
+                    lan_ip: lan_ipv4,
+                    tcp_port: p2p_port,
+                    udp_port: if fast_udp_port > 0 {
+                        Some(fast_udp_port)
+                    } else {
+                        None
+                    },
+                    upnp: cfg.upnp,
+                    natpmp: cfg.natpmp,
+                    stun: cfg.stun,
+                };
+                if nat_cmd_tx.send(request).is_ok() {
+                    nat_pending = true;
+                }
+            }
+        }
+        let tx = nat_tx.clone();
+        thread::spawn(move || {
+            let Ok(mut request) = nat_cmd_rx.recv() else {
+                return;
+            };
+            loop {
+                let report = nat::forward(&request);
+                let healthy = report.external_ip.is_some()
+                    || report.tcp_external_port.is_some()
+                    || report.udp_external_port.is_some();
+                if tx.send(report).is_err() {
+                    return;
+                }
+                // NAT-PMP leases are short; renew well within the 2h lease.
+                match nat_cmd_rx.recv_timeout(Duration::from_secs(if healthy { 1_800 } else { 60 }))
+                {
+                    Ok(next) => request = next,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+        drop(nat_tx);
+
+        if let Some((listener, udp, _)) = game {
+            let game_shared = shared.clone();
+            thread::spawn(move || game_tcp_main(listener, game_shared));
+            let udp_shared = shared.clone();
+            thread::spawn(move || game_udp_main(udp, udp_shared));
+        }
+
+        // Machine-readable lines for scripts and integration tests.
+        if cfg.seed_only {
+            println!("GAME_PORT=0");
+        } else {
+            println!("GAME_PORT={game_port}");
+        }
+        println!("P2P_ENDPOINT={public_endpoint}");
+        if cfg.private_mode {
+            println!("P2P_UDP_ENDPOINT=");
+            println!(
+                "PRIVATE_VIA={}",
+                cfg.seed.as_deref().unwrap_or("(missing hub)")
+            );
+        }
+        println!("BeamMMO P2P agent");
+        println!(
+            "  player        : {} ({})",
+            beam::sanitize_name(&cfg.name),
+            cfg.role
+        );
+        println!("  map           : {}", cfg.map);
+        println!(
+            "  session       : {} (id {:#x})",
+            full_key,
+            session_id(&full_key)
+        );
+        if cfg.seed_only {
+            println!("  game port     : (none — seed-only mode)");
+        } else {
+            println!("  game port     : {game_port}  <- BeamMP Direct Connect address");
+        }
+        if cfg.private_mode {
+            println!(
+                "  p2p endpoint  : private via {} (no public socket)",
+                cfg.seed.as_deref().unwrap_or("?")
+            );
+            if cfg.hub_token.is_none() {
+                println!(
+                    "  NOTE          : no BEAM_HUB_TOKEN/--hub-token; the hub rejects if accounts are required"
+                );
+            }
+        } else {
+            println!("  p2p endpoint  : {public_endpoint} (bound 0.0.0.0:{p2p_port})");
+        }
+        if cfg.seed_only {
+            println!("  mode          : SEED ONLY (relays NATed peers, no local game)");
+        } else if cfg.host {
+            println!("  mode          : BOOTSTRAP HOST (relays NATed peers)");
+        } else if cfg.private_mode {
+            println!("  mode          : PRIVATE (all peer traffic relayed through the hub)");
+        } else if let Some(seed) = &cfg.seed {
+            println!("  seed          : {seed}");
+        } else {
+            println!("  seed          : (none — this agent will only see itself)");
+        }
+        if cfg.no_relay {
+            println!("  relay         : disabled");
+        } else if !cfg.relay_endpoints().is_empty() {
+            println!("  relay         : {}", cfg.relay_endpoints().join(", "));
+        }
+        if cfg.punch {
+            println!("  p2p udp       : {lan_ip}:{fast_udp_port} (hole punching)");
+        }
+        if !nat_attempted {
+            if cfg.public_p2p_endpoint.is_some() {
+                println!("  port forward  : skipped (manual --public-endpoint)");
+            } else {
+                println!("  port forward  : disabled");
+            }
+        } else {
+            println!("  port forward  : probing UPnP/NAT-PMP in the background");
+        }
+        println!(
+            "  upload        : {} B/s target ({} per radius)",
+            cfg.upload_bps,
+            cfg.upload_bps / 3
+        );
+        println!(
+            "  download      : {} B/s target ({} per radius)",
+            cfg.download_bps,
+            cfg.download_bps / 3
+        );
+        println!(
+            "  radii         : up {}/{}/{} m · down {}/{}/{} m",
+            cfg.upload_realtime,
+            cfg.upload_lowfreq,
+            cfg.upload_gossip,
+            cfg.download_realtime,
+            cfg.download_lowfreq,
+            cfg.download_gossip
+        );
+        if cfg.host {
+            let advertised = public_endpoint
+                .rsplit_once(':')
+                .map(|(host, _)| host)
+                .unwrap_or("");
+            if advertised == "127.0.0.1" || is_private_ip(advertised) {
+                println!("  NOTE          : host advertises {public_endpoint}");
+                println!("                  LAN players can use this address as-is.");
+                println!(
+                    "                  Internet players need TCP {p2p_port} port-forwarded and"
+                );
+                println!("                  --public-endpoint <public-ip>:{p2p_port}.");
+                println!(
+                    "                  Without a forward, host a reachable seed instead; NATed"
+                );
+                println!("                  joiners are relayed through it once they can connect.");
+            }
+        }
+        if !cfg.seed_only {
+            println!("  HOW TO PLAY   :");
+            println!("    1. Start the BeamMP Launcher, then BeamNG.drive.");
+            println!("    2. BeamMP -> Direct Connect -> 127.0.0.1:{game_port}");
+            if !cfg.host {
+                if let Some(seed) = &cfg.seed {
+                    println!("    3. The agent joins the swarm through {seed}.");
+                } else {
+                    println!("    3. No --seed given: you are alone in this session.");
+                }
+            }
+        } else {
+            println!("  Share this P2P endpoint as --seed with every player.");
+        }
+        web::push_log(&logs, format!("agent started as {mode}"));
+        if let Some(seed) = &cfg.seed {
+            web::push_log(&logs, format!("seed {seed}"));
+        }
+        if cache_path.is_some() {
+            web::push_log(&logs, format!("peer cache: {cache_loaded} loaded"));
+        }
+        println!();
+
+        let explicit_public = cfg.public_p2p_endpoint.is_some();
+        Ok(Self {
+            cfg,
+            shared,
+            rx,
+            node,
+            local_spawns: HashMap::new(),
+            local_positions: HashMap::new(),
+            remotes: HashMap::new(),
+            pending_positions: HashMap::new(),
+            next_pid: 1,
+            next_vid: 0,
+            ready: false,
+            connection: None,
+            nat_rx,
+            nat_cmd_tx,
+            nat_pending,
+            nat_reported: false,
+            cache_path,
+            last_cache_save: 0,
+            cache_loaded,
+            dashboard,
+            actions,
+            logs,
+            public_endpoint,
+            lan_ip,
+            p2p_port,
+            fast_udp_port,
+            explicit_public,
+            now: 0,
+        })
+    }
+
+    fn log(&self, message: impl Into<String>) {
+        web::push_log(&self.logs, message);
+    }
+
+    fn refresh_dashboard(&self) {
+        let mut dashboard = match self.dashboard.lock() {
+            Ok(dashboard) => dashboard,
+            Err(_) => return,
+        };
+        dashboard.uptime_ms = self.now;
+        dashboard.stats = self.node.stats();
+        dashboard.upload_radii = self.node.upload_radii();
+        dashboard.download_radii = self.node.download_radii();
+        dashboard.upload_bps = self.node.upload_bps();
+        dashboard.download_bps = self.node.download_bps();
+        dashboard.bands = self.node.bands();
+        dashboard.public_endpoint = self.public_endpoint.clone();
+        dashboard.p2p_udp_endpoint =
+            String::from_utf8_lossy(self.node.fast_public_endpoint()).to_string();
+        let nat = self
+            .shared
+            .nat
+            .lock()
+            .map(|nat| nat.clone())
+            .unwrap_or_default();
+        dashboard.nat = nat.clone();
+        let private = self.cfg.private_mode;
+        let tcp = if private {
+            String::new()
+        } else {
+            self.public_endpoint.clone()
+        };
+        let udp = String::from_utf8_lossy(self.node.fast_public_endpoint()).to_string();
+        let hosting = self.node.hosting();
+        let internet = !private && (self.explicit_public || nat.tcp_external_port.is_some());
+        let seed = tcp.clone();
+        let command = if private || seed.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "--seed {} --key {} --map {}",
+                seed, self.cfg.key, self.cfg.map
+            )
+        };
+        let note = if private {
+            "Private mode: no public bootstrap address. Other players reach you through the hub."
+                .to_string()
+        } else if internet {
+            "Public bootstrap address — give this to another player.".to_string()
+        } else if nat.method == "probing" || self.nat_pending {
+            "Requesting a public port mapping from the router…".to_string()
+        } else if hosting {
+            "Hosting on the LAN; this address is not internet-reachable yet.".to_string()
+        } else {
+            "Not public yet. Open to internet or use a VPS hub.".to_string()
+        };
+        dashboard.bootstrap = web::BootstrapInfo {
+            tcp,
+            udp,
+            seed,
+            command,
+            key: self.cfg.key.clone(),
+            map: self.cfg.map.clone(),
+            hosting,
+            private,
+            internet,
+            note,
+        };
+        dashboard.logs = web::recent_logs(&self.logs);
+        dashboard.peers = self
+            .node
+            .peers()
+            .into_iter()
+            .map(|peer| {
+                let remote = self.remotes.get(&peer.id);
+                let id = peer_hex(peer.id);
+                PeerRow {
+                    short: short_peer(&id),
+                    id,
+                    name: remote.map(|player| player.name.clone()).unwrap_or_default(),
+                    pid: remote.map(|player| player.pid),
+                    distance: peer.distance,
+                    tier: peer.tier.as_str().to_string(),
+                    send_tier: peer.send_tier.as_str().to_string(),
+                    recv_tier: peer.recv_tier.as_str().to_string(),
+                    active: peer.active,
+                    connected: peer.connected,
+                    relayed: peer.relayed,
+                    relay_only: peer.relay_only,
+                    fast: peer.fast,
+                    last_heard_age_s: self.now.saturating_sub(peer.last_heard_ms) / 1000,
+                    position: [peer.position.x, peer.position.y, peer.position.z],
+                    udp_endpoint: String::from_utf8_lossy(&peer.udp_endpoint).to_string(),
+                }
+            })
+            .collect();
+        let mut locals: Vec<VehicleRow> = self
+            .local_positions
+            .iter()
+            .map(|(vid, json)| VehicleRow {
+                vid: *vid,
+                position: beam::extract_pos(json),
+                spawned: self.local_spawns.contains_key(vid),
+            })
+            .collect();
+        locals.sort_by_key(|vehicle| vehicle.vid);
+        dashboard.locals = locals;
+        let mut remotes: Vec<RemoteRow> = self
+            .remotes
+            .iter()
+            .map(|(id, player)| {
+                let id = peer_hex(*id);
+                RemoteRow {
+                    short: short_peer(&id),
+                    id,
+                    name: player.name.clone(),
+                    pid: player.pid,
+                    visible: player.visible,
+                    vehicles: player.vehicles.len(),
+                }
+            })
+            .collect();
+        remotes.sort_by_key(|remote| remote.pid);
+        dashboard.remotes = remotes;
+        dashboard.cache_loaded = self.cache_loaded;
+    }
+
+    fn run(mut self) -> Result<(), String> {
+        let start = Instant::now();
+        let mut next_status = 10_000u64;
+        let mut next_dashboard = 0u64;
+        self.refresh_dashboard();
+        loop {
+            thread::sleep(Duration::from_millis(20));
+            self.now = start.elapsed().as_millis() as u64;
+
+            while let Ok(event) = self.rx.try_recv() {
+                self.handle_game_event(event);
+            }
+            while let Ok(report) = self.nat_rx.try_recv() {
+                self.apply_nat_report(report);
+            }
+            self.handle_dashboard_actions();
+
+            let events = self.node.tick(self.now);
+            for event in events {
+                self.handle_node_event(event);
+            }
+
+            if self.cache_path.is_some() && self.now.saturating_sub(self.last_cache_save) >= 5_000 {
+                self.last_cache_save = self.now;
+                self.save_peer_cache();
+            }
+
+            if self.now >= next_dashboard {
+                next_dashboard = self.now + 500;
+                self.refresh_dashboard();
+            }
+
+            if self.cfg.verbose && self.now >= next_status {
+                next_status = self.now + 10_000;
+                let stats = self.node.stats();
+                println!(
+                    "[p2p] peers={} active={} rt={} lf={} gossip={} relayed={} fast={} cached={} up={}KiB/s down={}KiB/s sent={}KiB dropped={}KiB",
+                    stats.peers_known,
+                    stats.active,
+                    stats.realtime,
+                    stats.lowfreq,
+                    stats.gossip,
+                    stats.relayed,
+                    stats.fast_paths,
+                    self.cache_loaded,
+                    self.node.bands().upload.iter().map(|b| b.used_bps as u64).sum::<u64>() / 1024,
+                    self.node.bands().download.iter().map(|b| b.used_bps as u64).sum::<u64>() / 1024,
+                    stats.bytes_sent / 1024,
+                    stats.bytes_dropped / 1024
+                );
+            }
+        }
+    }
+
+    fn save_peer_cache(&self) {
+        let Some(path) = &self.cache_path else {
+            return;
+        };
+        let entries: Vec<(PeerDescriptor, u64, bool)> = self
+            .node
+            .export_peers()
+            .into_iter()
+            .map(|known| (known.descriptor, known.last_seen_ms, known.bootstrap))
+            .collect();
+        if let Err(error) = peers::save(path, self.node.config().session, self.now, &entries) {
+            if self.cfg.verbose {
+                eprintln!("[cache] could not save {}: {error}", path.display());
+            }
+            self.log(format!("cache save failed: {error}"));
+        }
+    }
+
+    fn handle_dashboard_actions(&mut self) {
+        let actions: Vec<web::DashboardAction> = self
+            .actions
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default();
+        for action in actions {
+            match action {
+                web::DashboardAction::AddBootstrap(raw) => {
+                    if self.cfg.private_mode {
+                        self.log("private mode cannot dial a bootstrap directly; use the hub");
+                        continue;
+                    }
+                    let raw = raw.trim();
+                    let address = raw
+                        .strip_prefix("--seed")
+                        .unwrap_or(raw)
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    if address.is_empty() || !address.contains(':') {
+                        self.log(format!("invalid bootstrap address: {raw}"));
+                        continue;
+                    }
+                    self.node.add_bootstrap_seed(address.as_bytes().to_vec());
+                    self.log(format!("bootstrap added: {address}"));
+                }
+                web::DashboardAction::OpenInternet => {
+                    if self.cfg.private_mode {
+                        self.log("private mode cannot open a public endpoint");
+                        continue;
+                    }
+                    let Some(lan_ip) = self.lan_ip.parse::<std::net::Ipv4Addr>().ok() else {
+                        self.log("cannot open to internet: no usable LAN IPv4 address");
+                        continue;
+                    };
+                    self.node.set_hosting(true);
+                    let request = ForwardRequest {
+                        lan_ip,
+                        tcp_port: self.p2p_port,
+                        udp_port: if self.fast_udp_port > 0 {
+                            Some(self.fast_udp_port)
+                        } else {
+                            None
+                        },
+                        upnp: true,
+                        natpmp: true,
+                        stun: true,
+                    };
+                    let probing = NatReport {
+                        attempted: true,
+                        method: "probing".to_string(),
+                        detail: "public port mapping requested".to_string(),
+                        ..NatReport::default()
+                    };
+                    if let Ok(mut nat) = self.shared.nat.lock() {
+                        *nat = probing.clone();
+                    }
+                    if let Ok(mut dashboard) = self.dashboard.lock() {
+                        dashboard.nat = probing;
+                    }
+                    if self.nat_cmd_tx.send(request).is_ok() {
+                        self.nat_pending = true;
+                        self.log("opening public hosting: requesting port mapping");
+                    } else {
+                        self.log("opening public hosting failed: NAT worker is not running");
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_nat_report(&mut self, report: NatReport) {
+        self.nat_pending = false;
+        let summary = match (report.external_tcp(), report.external_udp()) {
+            (Some(tcp), Some(udp)) => format!("TCP {tcp}, UDP {udp} via {}", report.method),
+            (Some(tcp), None) => format!("TCP {tcp} via {}", report.method),
+            (None, Some(udp)) => format!("UDP {udp} via {}", report.method),
+            (None, None) => match &report.external_ip {
+                Some(ip) => format!("external IP {ip}, no port mapping ({})", report.method),
+                None => format!("no mapping ({})", report.detail),
+            },
+        };
+        if let Some(tcp) = report.external_tcp() {
+            self.node.set_advertised_endpoint(tcp.clone());
+            self.public_endpoint = tcp;
+        }
+        if let Some(udp) = report.external_udp() {
+            self.node.set_fast_public_endpoint(udp);
+        }
+        if !self.nat_reported || report.external_ip.is_some() {
+            println!("[nat] {summary}");
+            self.log(format!("nat: {summary}"));
+            self.nat_reported = true;
+        }
+        *self.shared.nat.lock().unwrap() = report;
+    }
+
+    // -----------------------------------------------------------------------
+    // Game-facing events
+    // -----------------------------------------------------------------------
+
+    fn handle_game_event(&mut self, event: GameEvent) {
+        match event {
+            GameEvent::HandshakeDone(connection) => {
+                // Ignore a late handshake from an older socket if a newer
+                // launcher connection has already taken over.
+                if self
+                    .connection
+                    .map_or(true, |current| connection >= current)
+                {
+                    self.connection = Some(connection);
+                    println!("[game] launcher connected and authenticated");
+                }
+            }
+            GameEvent::LauncherGone(connection) => {
+                if self.connection != Some(connection) {
+                    // A stale launcher socket closed after a newer one took
+                    // over; do not tear down the live game's world.
+                    return;
+                }
+                self.connection = None;
+                println!("[game] launcher disconnected");
+                self.log("launcher disconnected");
+                self.ready = false;
+                let vids: Vec<u16> = self.local_spawns.keys().copied().collect();
+                for vid in vids {
+                    let msg = AppMsg::Delete { vid }.encode();
+                    self.node.broadcast_app(msg, Tier::LowFreq, true);
+                }
+                self.local_spawns.clear();
+                self.local_positions.clear();
+                let name = beam::sanitize_name(&self.cfg.name);
+                let left = AppMsg::Left {
+                    target: self.node.local_id(),
+                    name,
+                }
+                .encode();
+                self.node.broadcast_app(left, Tier::Gossip, true);
+            }
+            GameEvent::Packet(packet) => self.handle_game_packet(&packet),
+        }
+    }
+
+    fn handle_game_packet(&mut self, raw: &[u8]) {
+        if raw.is_empty() {
+            return;
+        }
+        // The time-sync packet is binary (`t` + 8-byte client time + 2-byte
+        // self-ping) and is frequently not valid UTF-8, so handle it before any
+        // text decoding.
+        if raw[0] == b't' {
+            let response = beam::format_time_response(raw, self.now);
+            send_game_bytes(&self.shared, &response);
+            return;
+        }
+        let text = match std::str::from_utf8(raw) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        match text.as_bytes()[0] {
+            b'p' => {
+                send_game_text(&self.shared, "p");
+                self.send_player_list();
+            }
+            b'H' => {
+                self.ready = true;
+                self.on_ready();
+            }
+            b'Z' => self.on_local_position(text),
+            b'O' => self.on_local_vehicle(text),
+            b'W' | b'V' | b'Y' | b'X' | b'R' => self.on_local_control(text, false),
+            b'E' => self.on_local_event(text),
+            b'C' => self.on_local_chat(text),
+            _ => {}
+        }
+    }
+
+    fn on_local_position(&mut self, text: &str) {
+        let (_code, pid, vid, data) = match beam::parse_control(text) {
+            Some(v) => v,
+            None => return,
+        };
+        if pid != LOCAL_PID {
+            return;
+        }
+        if let Some(pos) = beam::extract_pos(&data) {
+            self.node.set_position(Vec3::new(pos[0], pos[1], pos[2]));
+        }
+        self.local_positions.insert(vid, data);
+        self.publish_positions();
+    }
+
+    fn on_local_vehicle(&mut self, text: &str) {
+        let sub = match text.as_bytes().get(1) {
+            Some(b) => *b,
+            None => return,
+        };
+        match sub {
+            b's' => {
+                let car = match beam::parse_local_spawn(text) {
+                    Some(c) => c,
+                    None => return,
+                };
+                let vid = beam::extract_vid(&car).unwrap_or_else(|| {
+                    let mut v = self.next_vid;
+                    while self.local_spawns.contains_key(&v) {
+                        v = v.wrapping_add(1);
+                    }
+                    self.next_vid = v.wrapping_add(1);
+                    v
+                });
+                if let Some(pos) = beam::extract_pos(&car) {
+                    self.node.set_position(Vec3::new(pos[0], pos[1], pos[2]));
+                }
+                if self.cfg.verbose {
+                    println!("[game] local spawn vid={vid}");
+                }
+                self.local_spawns.insert(vid, car.clone());
+
+                // Echo the spawn back so the local client registers the vehicle
+                // under its server id (pid-vid).
+                let name = beam::sanitize_name(&self.cfg.name);
+                let role = beam::sanitize_role(&self.cfg.role);
+                send_game_text(
+                    &self.shared,
+                    &beam::format_spawn(LOCAL_PID, &role, &name, vid, &car),
+                );
+
+                let msg = AppMsg::Spawn {
+                    name,
+                    role,
+                    vid,
+                    car,
+                }
+                .encode();
+                self.node.broadcast_app(msg, Tier::LowFreq, true);
+                self.publish_positions();
+            }
+            b'd' => {
+                if let Some(vid) = beam::parse_delete(text) {
+                    self.local_spawns.remove(&vid);
+                    self.local_positions.remove(&vid);
+                    let msg = AppMsg::Delete { vid }.encode();
+                    self.node.broadcast_app(msg, Tier::LowFreq, true);
+                    self.publish_positions();
+                }
+            }
+            b'c' | b'r' | b't' | b'p' => {
+                let (code, pid, vid, data) = match beam::parse_control(text) {
+                    Some(v) => v,
+                    None => return,
+                };
+                if pid != LOCAL_PID {
+                    return;
+                }
+                if &code == b"Oc" {
+                    self.local_spawns.insert(vid, data.clone());
+                }
+                let msg = AppMsg::Control { code, vid, data }.encode();
+                self.node.broadcast_app(msg, Tier::LowFreq, true);
+            }
+            b'm' => {
+                if let Some((_pid, vid)) = beam::parse_camera(text) {
+                    let msg = AppMsg::Camera { vid }.encode();
+                    self.node.broadcast_app(msg, Tier::LowFreq, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_local_control(&mut self, text: &str, _reliable: bool) {
+        let (code, pid, vid, data) = match beam::parse_control(text) {
+            Some(v) => v,
+            None => return,
+        };
+        if pid != LOCAL_PID {
+            return;
+        }
+        let msg = AppMsg::Control { code, vid, data }.encode();
+        // Controller/electrics/inputs/powertrain packs are per-tick state: let
+        // the token bucket drop them under pressure instead of building a
+        // reliable backlog.
+        self.node.broadcast_app(msg, Tier::LowFreq, false);
+    }
+
+    fn on_local_event(&mut self, text: &str) {
+        if let Some((name, data)) = beam::parse_event(text) {
+            let msg = AppMsg::Event { name, data }.encode();
+            self.node.broadcast_app(msg, Tier::LowFreq, true);
+        }
+    }
+
+    fn on_local_chat(&mut self, text: &str) {
+        if let Some((name, message)) = beam::parse_chat(text) {
+            let msg = AppMsg::Chat { name, message }.encode();
+            self.node.broadcast_app(msg, Tier::Gossip, true);
+        }
+    }
+
+    fn on_ready(&mut self) {
+        let name = beam::sanitize_name(&self.cfg.name);
+        send_game_text(&self.shared, &format!("Sn{name}"));
+
+        // Replay every currently visible remote vehicle so a late-joining local
+        // game sees the same world the agent already knows about.
+        let owners: Vec<PeerId> = self.remotes.keys().copied().collect();
+        for owner in owners {
+            self.inject_remote_player(&owner);
+        }
+        self.send_player_list();
+        println!("[game] sync requested (H) — sent local world state");
+    }
+
+    fn send_player_list(&self) {
+        let mut names = vec![beam::sanitize_name(&self.cfg.name)];
+        let mut pings = vec![(LOCAL_PID, 0u16)];
+        let mut remotes: Vec<&RemotePlayer> = self.remotes.values().filter(|p| p.visible).collect();
+        remotes.sort_by_key(|p| p.pid);
+        for player in remotes {
+            names.push(player.name.clone());
+            pings.push((player.pid, 0));
+        }
+        self.shared
+            .players
+            .store(names.len() as u32, Ordering::Relaxed);
+        send_game_text(
+            &self.shared,
+            &beam::format_player_list(&names, self.cfg.max_players),
+        );
+        send_game_bytes(&self.shared, &beam::format_pings(&pings));
+    }
+
+    fn announce_remote(&mut self, owner: PeerId) {
+        let welcome = match self.remotes.get_mut(&owner) {
+            Some(player) if player.visible && !player.announced => {
+                player.announced = true;
+                Some(player.name.clone())
+            }
+            _ => None,
+        };
+        if let Some(name) = welcome {
+            send_game_text(&self.shared, &format!("JWelcome {name}!"));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // P2P events
+    // -----------------------------------------------------------------------
+
+    /// Apply the two independent directional tiers for a peer: receive data
+    /// controls local visibility; send data controls whether we replay our world.
+    fn apply_peer_tiers(&mut self, id: PeerId) {
+        let Some(peer) = self.node.peer_snapshot(id) else {
+            return;
+        };
+        let recv_data = peer.recv_tier >= Tier::LowFreq;
+        let send_data = peer.send_tier >= Tier::LowFreq;
+        if recv_data {
+            if let Some(player) = self.remotes.get_mut(&id) {
+                player.visible = true;
+            }
+            self.node.send_app(id, AppMsg::RequestSnapshot.encode());
+        } else {
+            self.remove_remote(id, false);
+        }
+        if send_data {
+            let snapshot = self.build_snapshot();
+            self.node.send_app(id, snapshot);
+        }
+        self.send_player_list();
+    }
+
+    fn handle_node_event(&mut self, event: NodeEvent) {
+        match event {
+            NodeEvent::Discovered { id, distance, .. } => {
+                if self.cfg.verbose {
+                    println!(
+                        "[p2p] discovered {id} at {distance:.0}m (tier {})",
+                        self.node
+                            .peer_snapshot(id)
+                            .map(|p| p.tier.as_str())
+                            .unwrap_or("none")
+                    );
+                }
+            }
+            NodeEvent::Activated {
+                id,
+                send_tier,
+                recv_tier,
+            } => {
+                if self.cfg.verbose {
+                    println!(
+                        "[p2p] {id} activated (send {}, recv {})",
+                        send_tier.as_str(),
+                        recv_tier.as_str()
+                    );
+                }
+                self.log(format!(
+                    "{id} activated (send {}, recv {})",
+                    send_tier.as_str(),
+                    recv_tier.as_str()
+                ));
+                self.apply_peer_tiers(id);
+            }
+            NodeEvent::Promoted {
+                id,
+                from_send,
+                to_send,
+                from_recv,
+                to_recv,
+            } => {
+                if self.cfg.verbose {
+                    println!(
+                        "[p2p] {id} promoted send {}->{}, recv {}->{}",
+                        from_send.as_str(),
+                        to_send.as_str(),
+                        from_recv.as_str(),
+                        to_recv.as_str()
+                    );
+                }
+                self.apply_peer_tiers(id);
+            }
+            NodeEvent::Demoted {
+                id,
+                from_send,
+                to_send,
+                from_recv,
+                to_recv,
+            } => {
+                if self.cfg.verbose {
+                    println!(
+                        "[p2p] {id} demoted send {}->{}, recv {}->{}",
+                        from_send.as_str(),
+                        to_send.as_str(),
+                        from_recv.as_str(),
+                        to_recv.as_str()
+                    );
+                }
+                self.apply_peer_tiers(id);
+            }
+            NodeEvent::Deactivated { id } => {
+                if self.cfg.verbose {
+                    println!("[p2p] {id} deactivated");
+                }
+                self.remove_remote(id, false);
+                self.send_player_list();
+            }
+            NodeEvent::Connected { id } => {
+                if self.cfg.verbose {
+                    println!("[p2p] {id} connected");
+                }
+            }
+            NodeEvent::RadiusChanged {
+                direction,
+                tier,
+                from,
+                to,
+            } => {
+                if self.cfg.verbose {
+                    println!(
+                        "[p2p] {} {} radius {:.0}m -> {:.0}m",
+                        direction.as_str(),
+                        tier.as_str(),
+                        from,
+                        to
+                    );
+                }
+                self.log(format!(
+                    "{} {} radius {:.0}m -> {:.0}m",
+                    direction.as_str(),
+                    tier.as_str(),
+                    from,
+                    to
+                ));
+            }
+            NodeEvent::FastPathEstablished { id } => {
+                if self.cfg.verbose {
+                    println!("[p2p] {id} direct UDP path established");
+                }
+                self.log(format!("{id} direct UDP path established"));
+            }
+            NodeEvent::FastPathLost { id } => {
+                if self.cfg.verbose {
+                    println!("[p2p] {id} direct UDP path lost");
+                }
+                self.log(format!("{id} direct UDP path lost"));
+            }
+            NodeEvent::Disconnected { id, .. } => {
+                self.log(format!("{id} disconnected"));
+                let name = self
+                    .remotes
+                    .get(&id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Player".to_string());
+                self.remove_remote(id, true);
+                let msg = AppMsg::Left { target: id, name }.encode();
+                self.node.broadcast_app(msg, Tier::Gossip, true);
+                self.send_player_list();
+            }
+            NodeEvent::AppReceived { owner, payload, .. } => {
+                if let Some(msg) = AppMsg::decode(&payload) {
+                    self.handle_remote_app(owner, msg);
+                }
+            }
+            NodeEvent::StateReceived { owner, payload, .. } => {
+                if let Some(AppMsg::Positions { entries }) = AppMsg::decode(&payload) {
+                    self.handle_remote_positions(owner, entries);
+                }
+            }
+            NodeEvent::BootstrapResult { peers } => {
+                println!("[p2p] bootstrap returned {peers} peer(s)");
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_remote_app(&mut self, owner: PeerId, msg: AppMsg) {
+        match msg {
+            AppMsg::PlayerInfo { name, role } => {
+                let mut changed = false;
+                {
+                    let player = self.ensure_remote(owner);
+                    let name = beam::sanitize_name(&name);
+                    let role = beam::sanitize_role(&role);
+                    if player.name != name || player.role != role {
+                        player.name = name;
+                        player.role = role;
+                        changed = true;
+                    }
+                }
+                self.announce_remote(owner);
+                if changed {
+                    self.send_player_list();
+                }
+            }
+            AppMsg::Snapshot {
+                name,
+                role,
+                spawns,
+                positions,
+            } => {
+                {
+                    let player = self.ensure_remote(owner);
+                    player.name = beam::sanitize_name(&name);
+                    player.role = beam::sanitize_role(&role);
+                    player.visible = true;
+                    for spawn in &spawns {
+                        let vehicle = player.vehicles.entry(spawn.vid).or_insert(RemoteVehicle {
+                            car: None,
+                            position: None,
+                            injected: false,
+                        });
+                        if vehicle.car.as_deref() != Some(spawn.car.as_str()) {
+                            vehicle.car = Some(spawn.car.clone());
+                            vehicle.injected = false;
+                        }
+                    }
+                    for pos in &positions {
+                        let vehicle = player.vehicles.entry(pos.vid).or_insert(RemoteVehicle {
+                            car: None,
+                            position: None,
+                            injected: false,
+                        });
+                        vehicle.position = Some(pos.json.clone());
+                    }
+                }
+                self.announce_remote(owner);
+                for spawn in &spawns {
+                    self.inject_remote_spawn(owner, spawn.vid);
+                }
+                for pos in &positions {
+                    self.inject_remote_position(owner, pos.vid);
+                }
+                self.send_player_list();
+            }
+            AppMsg::Spawn {
+                name,
+                role,
+                vid,
+                car,
+            } => {
+                if self.cfg.verbose {
+                    println!("[p2p] spawn from {owner} vid={vid}");
+                }
+                {
+                    let player = self.ensure_remote(owner);
+                    player.name = beam::sanitize_name(&name);
+                    player.role = beam::sanitize_role(&role);
+                    player.visible = true;
+                    let vehicle = player.vehicles.entry(vid).or_insert(RemoteVehicle {
+                        car: None,
+                        position: None,
+                        injected: false,
+                    });
+                    if vehicle.car.as_deref() != Some(car.as_str()) {
+                        vehicle.car = Some(car);
+                        vehicle.injected = false;
+                    }
+                }
+                self.announce_remote(owner);
+                self.inject_remote_spawn(owner, vid);
+                self.send_player_list();
+            }
+            AppMsg::Delete { vid } => {
+                let deleted = self
+                    .remotes
+                    .get_mut(&owner)
+                    .and_then(|p| p.vehicles.remove(&vid))
+                    .map(|v| v.injected)
+                    .unwrap_or(false);
+                if deleted {
+                    if let Some(pid) = self.remotes.get(&owner).map(|p| p.pid) {
+                        send_game_text(&self.shared, &beam::format_delete(pid, vid));
+                    }
+                }
+                self.pending_positions.remove(&(owner, vid));
+            }
+            AppMsg::Control { code, vid, data } => {
+                if &code == b"Oc" {
+                    if let Some(vehicle) = self
+                        .remotes
+                        .get_mut(&owner)
+                        .and_then(|p| p.vehicles.get_mut(&vid))
+                    {
+                        vehicle.car = Some(data.clone());
+                    }
+                }
+                if self.remote_vehicle_injected(owner, vid) {
+                    if let Some(pid) = self.remotes.get(&owner).map(|p| p.pid) {
+                        send_game_text(&self.shared, &beam::format_control(code, pid, vid, &data));
+                    }
+                }
+            }
+            AppMsg::Camera { vid } => {
+                if self.remote_vehicle_injected(owner, vid) {
+                    if let Some(pid) = self.remotes.get(&owner).map(|p| p.pid) {
+                        send_game_text(&self.shared, &beam::format_camera(pid, vid));
+                    }
+                }
+            }
+            AppMsg::Chat { name, message } => {
+                let display = {
+                    let player = self.ensure_remote(owner);
+                    let name = beam::sanitize_name(&name);
+                    if player.name == "Player" && !name.is_empty() {
+                        player.name = name.clone();
+                    }
+                    player.name.clone()
+                };
+                send_game_text(&self.shared, &beam::format_chat(&display, &message));
+            }
+            AppMsg::Event { name, data } => {
+                send_game_text(&self.shared, &format!("E:{name}:{data}"));
+            }
+            AppMsg::Positions { entries } => {
+                self.handle_remote_positions(owner, entries);
+            }
+            AppMsg::Left { target, name } => {
+                let display = self
+                    .remotes
+                    .get(&target)
+                    .map(|p| p.name.clone())
+                    .unwrap_or(name);
+                self.remove_remote_with_name(target, true, &display);
+                self.send_player_list();
+            }
+            AppMsg::RequestSnapshot => {
+                // Only answer if we also consider this peer a real data peer.
+                let wants = self
+                    .node
+                    .peer_snapshot(owner)
+                    .map(|p| p.active && p.send_tier >= Tier::LowFreq)
+                    .unwrap_or(false);
+                if wants {
+                    let snapshot = self.build_snapshot();
+                    self.node.send_app(owner, snapshot);
+                }
+            }
+        }
+    }
+
+    fn handle_remote_positions(&mut self, owner: PeerId, entries: Vec<PositionState>) {
+        for entry in entries {
+            {
+                let player = self.ensure_remote(owner);
+                let vehicle = player.vehicles.entry(entry.vid).or_insert(RemoteVehicle {
+                    car: None,
+                    position: None,
+                    injected: false,
+                });
+                vehicle.position = Some(entry.json);
+            }
+            self.inject_remote_position(owner, entry.vid);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Injection into the local game
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::map_entry)] // alloc_pid needs to inspect the map first
+    fn ensure_remote(&mut self, owner: PeerId) -> &mut RemotePlayer {
+        if !self.remotes.contains_key(&owner) {
+            let pid = self.alloc_pid();
+            self.remotes.insert(
+                owner,
+                RemotePlayer {
+                    pid,
+                    name: "Player".to_string(),
+                    role: "USER".to_string(),
+                    visible: false,
+                    announced: false,
+                    vehicles: HashMap::new(),
+                },
+            );
+        }
+        self.remotes.get_mut(&owner).expect("just inserted")
+    }
+
+    fn alloc_pid(&mut self) -> u8 {
+        let mut pid = self.next_pid.max(1);
+        for _ in 0..254 {
+            if pid == 0 {
+                pid = 1;
+            }
+            if !self.remotes.values().any(|p| p.pid == pid) {
+                self.next_pid = pid.wrapping_add(1);
+                if self.next_pid == 0 {
+                    self.next_pid = 1;
+                }
+                return pid;
+            }
+            pid = pid.wrapping_add(1);
+        }
+        255
+    }
+
+    fn remote_vehicle_injected(&self, owner: PeerId, vid: u16) -> bool {
+        self.remotes
+            .get(&owner)
+            .and_then(|p| p.vehicles.get(&vid))
+            .map(|v| v.injected)
+            .unwrap_or(false)
+    }
+
+    fn inject_remote_spawn(&mut self, owner: PeerId, vid: u16) {
+        let (pid, name, role, car, injected) = match self.remotes.get(&owner) {
+            Some(player) => match player.vehicles.get(&vid) {
+                Some(vehicle) => (
+                    player.pid,
+                    player.name.clone(),
+                    player.role.clone(),
+                    vehicle.car.clone(),
+                    vehicle.injected,
+                ),
+                None => return,
+            },
+            None => return,
+        };
+        let car = match car {
+            Some(car) => car,
+            None => return,
+        };
+        if !injected {
+            send_game_text(
+                &self.shared,
+                &beam::format_spawn(pid, &role, &name, vid, &car),
+            );
+            if let Some(vehicle) = self
+                .remotes
+                .get_mut(&owner)
+                .and_then(|p| p.vehicles.get_mut(&vid))
+            {
+                vehicle.injected = true;
+            }
+        }
+        self.inject_pending_position(owner, vid);
+    }
+
+    fn inject_remote_position(&mut self, owner: PeerId, vid: u16) {
+        let (pid, json, injected) = match self.remotes.get(&owner) {
+            Some(player) => match player.vehicles.get(&vid) {
+                Some(vehicle) => (player.pid, vehicle.position.clone(), vehicle.injected),
+                None => return,
+            },
+            None => return,
+        };
+        let json = match json {
+            Some(json) => json,
+            None => return,
+        };
+        if injected {
+            send_game_text(&self.shared, &beam::format_position(pid, vid, &json));
+        } else {
+            self.pending_positions.insert((owner, vid), json);
+        }
+    }
+
+    fn inject_pending_position(&mut self, owner: PeerId, vid: u16) {
+        let json = match self.pending_positions.remove(&(owner, vid)) {
+            Some(json) => json,
+            None => return,
+        };
+        if let Some(pid) = self.remotes.get(&owner).map(|p| p.pid) {
+            send_game_text(&self.shared, &beam::format_position(pid, vid, &json));
+        }
+    }
+
+    fn inject_remote_player(&mut self, owner: &PeerId) {
+        let (pid, name, role, vehicles) = match self.remotes.get(owner) {
+            Some(player) if player.visible => (
+                player.pid,
+                player.name.clone(),
+                player.role.clone(),
+                player
+                    .vehicles
+                    .iter()
+                    .map(|(vid, vehicle)| (*vid, vehicle.car.clone(), vehicle.position.clone()))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => return,
+        };
+        for (vid, car, position) in vehicles {
+            if let Some(car) = car {
+                send_game_text(
+                    &self.shared,
+                    &beam::format_spawn(pid, &role, &name, vid, &car),
+                );
+                if let Some(json) = position {
+                    send_game_text(&self.shared, &beam::format_position(pid, vid, &json));
+                }
+            }
+        }
+        let _ = pid;
+    }
+
+    fn remove_remote(&mut self, owner: PeerId, full: bool) {
+        let name = self
+            .remotes
+            .get(&owner)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Player".to_string());
+        self.remove_remote_with_name(owner, full, &name);
+    }
+
+    fn remove_remote_with_name(&mut self, owner: PeerId, full: bool, name: &str) {
+        let snapshot = self.remotes.get(&owner).map(|player| {
+            (
+                player.pid,
+                player
+                    .vehicles
+                    .iter()
+                    .map(|(vid, vehicle)| (*vid, vehicle.injected))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        if let Some((pid, vehicles)) = snapshot {
+            for (vid, injected) in vehicles {
+                if injected {
+                    send_game_text(&self.shared, &beam::format_delete(pid, vid));
+                }
+            }
+            self.pending_positions.retain(|(o, _), _| *o != owner);
+            if let Some(player) = self.remotes.get_mut(&owner) {
+                player.vehicles.clear();
+                player.visible = false;
+                player.announced = false;
+            }
+            if full {
+                self.remotes.remove(&owner);
+                send_game_text(&self.shared, &format!("L{name} left the server!"));
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Snapshot / publishing
+    // -----------------------------------------------------------------------
+
+    fn build_snapshot(&self) -> Vec<u8> {
+        let mut spawns: Vec<VehicleSpawn> = self
+            .local_spawns
+            .iter()
+            .map(|(vid, car)| VehicleSpawn {
+                vid: *vid,
+                car: car.clone(),
+            })
+            .collect();
+        spawns.sort_by_key(|s| s.vid);
+        let mut positions: Vec<PositionState> = self
+            .local_positions
+            .iter()
+            .map(|(vid, json)| PositionState {
+                vid: *vid,
+                json: json.clone(),
+            })
+            .collect();
+        positions.sort_by_key(|p| p.vid);
+        AppMsg::Snapshot {
+            name: beam::sanitize_name(&self.cfg.name),
+            role: beam::sanitize_role(&self.cfg.role),
+            spawns,
+            positions,
+        }
+        .encode()
+    }
+
+    fn publish_positions(&mut self) {
+        if self.local_positions.is_empty() {
+            return;
+        }
+        let mut entries: Vec<PositionState> = self
+            .local_positions
+            .iter()
+            .map(|(vid, json)| PositionState {
+                vid: *vid,
+                json: json.clone(),
+            })
+            .collect();
+        entries.sort_by_key(|p| p.vid);
+        self.node
+            .publish_state(AppMsg::Positions { entries }.encode());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Game-facing transport threads
+// ---------------------------------------------------------------------------
+
+fn game_tcp_main(listener: TcpListener, shared: Arc<Shared>) {
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let shared = shared.clone();
+                thread::spawn(move || {
+                    if let Err(e) = handle_launcher(stream, shared) {
+                        eprintln!("[game] launcher connection ended: {e}");
+                    }
+                });
+            }
+            Err(e) => {
+                eprintln!("[game] accept failed: {e}");
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+fn handle_launcher(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()> {
+    stream.set_nodelay(true).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+
+    let mut code = [0u8; 1];
+    stream.read_exact(&mut code)?;
+    match code[0] {
+        b'P' => {
+            stream.write_all(b"P")?;
+            return Ok(());
+        }
+        b'I' => {
+            let players = shared.players.load(Ordering::Relaxed).max(1);
+            let info = beam::server_info_json(
+                &shared.cfg.map,
+                &shared.cfg.name,
+                players,
+                shared.cfg.max_players,
+            );
+            write_frame(&mut stream, info.as_bytes())?;
+            return Ok(());
+        }
+        b'C' => {}
+        other => {
+            eprintln!("[game] unexpected handshake byte {:?}", other as char);
+            return Ok(());
+        }
+    }
+
+    let version = match read_frame(&mut stream) {
+        Some(v) => v,
+        None => return Ok(()),
+    };
+    if !version.starts_with(b"VC") {
+        let _ = write_frame(&mut stream, b"KInvalid client version");
+        return Ok(());
+    }
+    write_frame(&mut stream, b"A")?;
+
+    let key = match read_frame(&mut stream) {
+        Some(k) => k,
+        None => return Ok(()),
+    };
+    if key.len() > 50 {
+        let _ = write_frame(&mut stream, b"KInvalid authentication key");
+        return Ok(());
+    }
+    // An empty key is accepted: BeamMMO is keyed by the P2P session key, and the
+    // launcher may be offline. The real BeamMP backend is never contacted.
+
+    // The launcher expects `P<client id>` here. We always give the local game
+    // player id 0; remote players are mapped into 1..=254 by this agent.
+    write_frame(&mut stream, format!("P{LOCAL_PID}").as_bytes())?;
+
+    loop {
+        let packet = match read_frame(&mut stream) {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        if packet == b"SR" {
+            // BeamMP servers answer the mod-list request with a JSON array. An
+            // empty array means "no server-side mods" and is what current
+            // launchers expect; the legacy "-" answer also works but logs a
+            // JSON parse warning in the launcher.
+            write_frame(&mut stream, b"[]")?;
+        } else if packet == b"Done" {
+            break;
+        } else if packet.starts_with(b"f") {
+            write_frame(&mut stream, b"CO")?;
+        } else {
+            break;
+        }
+    }
+
+    let magic = random_magic();
+    *shared.magic.lock().unwrap() = Some(magic.clone());
+    let mut magic_packet = b"U".to_vec();
+    magic_packet.extend_from_slice(&magic);
+    write_frame(&mut stream, &magic_packet)?;
+
+    let mut map_packet = b"M".to_vec();
+    map_packet.extend_from_slice(shared.cfg.map.as_bytes());
+    write_frame(&mut stream, &map_packet)?;
+
+    let connection = shared.next_connection.fetch_add(1, Ordering::Relaxed) + 1;
+    let writer = stream.try_clone()?;
+    *shared.writer.lock().unwrap() = Some((connection, writer));
+    let _ = shared.tx.send(GameEvent::HandshakeDone(connection));
+
+    // The TCP channel can be idle because positions and pings travel over UDP.
+    stream.set_read_timeout(None).ok();
+    while let Some(packet) = read_frame(&mut stream) {
+        if packet.is_empty() {
+            continue;
+        }
+        let decompressed = match beam::decompress(&packet) {
+            Some(d) => d,
+            None => continue,
+        };
+        if decompressed.is_empty() {
+            continue;
+        }
+        if shared.tx.send(GameEvent::Packet(decompressed)).is_err() {
+            break;
+        }
+    }
+
+    {
+        let mut writer = shared.writer.lock().unwrap();
+        if writer.as_ref().map(|(id, _)| *id) == Some(connection) {
+            *writer = None;
+            *shared.magic.lock().unwrap() = None;
+        }
+    }
+    let _ = shared.tx.send(GameEvent::LauncherGone(connection));
+    Ok(())
+}
+
+fn game_udp_main(socket: UdpSocket, shared: Arc<Shared>) {
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
+    let mut buffer = vec![0u8; 65_535];
+    // The launcher proves ownership of the UDP socket by echoing the current
+    // magic; afterwards its datagrams are accepted only from that source. Both
+    // are reset when the launcher reconnects with a new magic.
+    let mut bound_magic: Option<Vec<u8>> = None;
+    let mut bound_source: Option<std::net::SocketAddr> = None;
+
+    loop {
+        let (n, source) = match socket.recv_from(&mut buffer) {
+            Ok(v) => v,
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[game] udp receive failed: {e}");
+                break;
+            }
+        };
+        let data = &buffer[..n];
+        if data == b"P" {
+            let _ = socket.send_to(b"P", source);
+            continue;
+        }
+        if data.len() < 2 || data[1] != b':' {
+            continue;
+        }
+        // BeamMP prefixes UDP packets with `client_id + 1`; the local game is
+        // always mapped to server player id 0, so only 0x01 is ours.
+        let id = data[0].wrapping_sub(1);
+        if id != LOCAL_PID {
+            continue;
+        }
+        let rest = &data[2..];
+
+        let current_magic = shared.magic.lock().unwrap().clone();
+        if let Some(ref magic) = current_magic {
+            if rest.len() == magic.len() && rest == magic.as_slice() {
+                if bound_magic.as_ref() != Some(magic) {
+                    if shared.cfg.verbose {
+                        println!("[game] UDP magic bound from {source}");
+                    }
+                    bound_magic = Some(magic.clone());
+                    bound_source = Some(source);
+                }
+                continue;
+            }
+        }
+        if bound_magic.as_ref() != current_magic.as_ref() {
+            continue;
+        }
+        if bound_source != Some(source) {
+            continue;
+        }
+        if rest == b"p" {
+            let _ = socket.send_to(b"p", source);
+            continue;
+        }
+        if let Some(packet) = beam::decompress(rest) {
+            if !packet.is_empty() {
+                let _ = shared.tx.send(GameEvent::Packet(packet));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn send_game_bytes(shared: &Shared, data: &[u8]) {
+    let mut guard = shared.writer.lock().unwrap();
+    if let Some((_id, stream)) = guard.as_mut() {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut frame = Vec::with_capacity(4 + data.len());
+        frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        frame.extend_from_slice(data);
+        if stream.write_all(&frame).is_err() {
+            *guard = None;
+        }
+    }
+}
+
+fn send_game_text(shared: &Shared, text: &str) {
+    send_game_bytes(shared, text.as_bytes());
+}
+
+fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut header = [0u8; 4];
+    if stream.read_exact(&mut header).is_err() {
+        return None;
+    }
+    let len = u32::from_le_bytes(header) as usize;
+    if len > 100 * 1024 * 1024 {
+        return None;
+    }
+    let mut data = vec![0u8; len];
+    if stream.read_exact(&mut data).is_err() {
+        return None;
+    }
+    Some(data)
+}
+
+fn write_frame(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(4 + data.len());
+    frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    frame.extend_from_slice(data);
+    stream.write_all(&frame)
+}
+
+fn random_magic() -> Vec<u8> {
+    let counter = MAGIC_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut state =
+        nanos ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (std::process::id() as u64);
+    let mut out = vec![0u8; 64];
+    for byte in out.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = (state & 0xff) as u8;
+    }
+    out
+}
+
+fn peer_hex(id: PeerId) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in id.as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn short_peer(id: &str) -> String {
+    if id.len() > 12 {
+        format!("{}…", &id[..12])
+    } else {
+        id.to_string()
+    }
+}
+
+fn is_private_ip(host: &str) -> bool {
+    let octets: Vec<u8> = host
+        .split('.')
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    if octets.len() != 4 {
+        return false;
+    }
+    octets[0] == 10
+        || (octets[0] == 192 && octets[1] == 168)
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || octets[0] == 127
+}
+
+fn guess_local_ip() -> String {
+    // Connecting a UDP socket does not send anything; it only asks the OS which
+    // source address it would use. Try a public address first (gives the LAN IP
+    // when there is a default route) and fall back to common router addresses so
+    // an offline/LAN-only machine still advertises a usable address.
+    const TARGETS: [&str; 4] = [
+        "8.8.8.8:80",
+        "192.168.0.1:9",
+        "10.255.255.255:9",
+        "172.16.0.1:9",
+    ];
+    for target in TARGETS {
+        if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+            if socket.connect(target).is_ok() {
+                if let Ok(addr) = socket.local_addr() {
+                    let ip = addr.ip().to_string();
+                    if ip != "0.0.0.0" && !ip.starts_with("127.") {
+                        return ip;
+                    }
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
