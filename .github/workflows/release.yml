@@ -1,0 +1,45 @@
+name: Release installers
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v4
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: BeamMMO v0.0.1
+          body: |
+            BeamMMO v0.0.1 — peer-to-peer BeamNG.drive via BeamMP.
+
+            ## Installers
+            - **Windows:** `BeamMMO-Setup-0.0.1.exe` (per-user install, no admin)
+            - **Linux:** `beammo_0.0.1_amd64.deb` (Ubuntu 24.04 / glibc 2.39+)
+            - `SHA256SUMS-0.0.1.txt`
+
+            ## Quick start
+            1. Install and launch BeamMMO. Leave the seed blank to host the
+               default Italy lobby, or enter a host seed to join.
+            2. Launch the included BeamMP Launcher.
+            3. In BeamMP, choose **Direct Connect** and enter
+               `127.0.0.1:30814`.
+            4. Spawn a vehicle.
+
+            The dashboard opens automatically. Public sessions use the level
+            name as their key (`italy`, `gridmap_v2`, ...). The agent is
+            unsigned; Windows SmartScreen may ask for confirmation.
+          files: |
+            releases/v0.0.1/BeamMMO-Setup-0.0.1.exe
+            releases/v0.0.1/beammo_0.0.1_amd64.deb
+            releases/v0.0.1/SHA256SUMS-0.0.1.txt
+          fail_on_unmatched_files: true

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=BeamMMO
+Comment=Start the BeamMMO P2P BeamNG lobby
+Exec=beammo
+Icon=applications-games
+Terminal=true
+Categories=Game;Network;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=BeamMP Launcher
+Comment=Launch BeamNG.drive with BeamMP
+Exec=/opt/beammmo/BeamMP-Launcher
+Path=/opt/beammmo
+Icon=applications-games
+Terminal=true
+Categories=Game;Network;
