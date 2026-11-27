@@ -28,6 +28,7 @@ pub enum DashboardAction {
     SetBandwidth { upload_bps: u32, download_bps: u32 },
     SwitchSession { key: String, map: String },
     LaunchBeamMp,
+    SetMaxRenderCars(u32),
 }
 
 pub type Actions = Arc<Mutex<VecDeque<DashboardAction>>>;
@@ -121,6 +122,8 @@ pub struct Dashboard {
     pub web_url: String,
     pub beammp_launcher: String,
     pub beammp_state: String,
+    pub max_render_cars: u32,
+    pub rendered_cars: u32,
     pub public_endpoint: String,
     pub uptime_ms: u64,
     pub cache_path: String,
@@ -187,6 +190,10 @@ impl Dashboard {
             "\"beammp_launcher\":\"{}\",\"beammp_state\":\"{}\",",
             escape_json(&self.beammp_launcher),
             escape_json(&self.beammp_state)
+        ));
+        out.push_str(&format!(
+            "\"max_render_cars\":{},\"rendered_cars\":{},",
+            self.max_render_cars, self.rendered_cars
         ));
         out.push_str(&format!(
             "\"public_endpoint\":\"{}\",",
@@ -606,6 +613,30 @@ fn handle_client(
                 head_only,
             )
         }
+        ("POST", "/api/render") => {
+            let Some(max_cars) = json_u64(&body, "max_cars")
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|value| *value <= 512)
+            else {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"expected max_cars between 0 and 512"}"#,
+                    head_only,
+                );
+            };
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::SetMaxRenderCars(max_cars));
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
         ("POST", "/api/launch/beammp") => {
             let path = dashboard
                 .lock()
@@ -881,6 +912,12 @@ a{color:var(--blue)}
       <button onclick="applyBandwidth()">Apply targets</button>
       <span id="bwMsg" class="sub"></span>
     </div>
+    <div class="row bwrow">
+      <span class="k">Max cars to render</span><input id="maxCars" type="number" min="0" max="512" step="1" style="width:90px"> <span class="muted">(0 = all)</span>
+      <button onclick="applyMaxCars()">Apply</button>
+      <span id="maxCarsMsg" class="sub"></span>
+      <span id="renderedCars" class="sub"></span>
+    </div>
     <div id="bands"></div></section>
   <section class="grid2">
     <div class="panel"><h2>Player roster</h2><div style="overflow:auto"><table id="remotes"></table></div></div>
@@ -999,9 +1036,24 @@ async function applySession() {
 }
 
 function renderBandwidth(d) {
-  const up = $('upBps'), down = $('downBps');
+  const up = $('upBps'), down = $('downBps'), cars = $('maxCars');
   if (document.activeElement !== up) up.value = Math.max(1, Math.round(Number(d.upload_bps || 0) / 1024));
   if (document.activeElement !== down) down.value = Math.max(1, Math.round(Number(d.download_bps || 0) / 1024));
+  if (document.activeElement !== cars) cars.value = Number(d.max_render_cars || 0);
+  $('renderedCars').textContent = `rendered: ${Number(d.rendered_cars || 0)} car(s)`;
+}
+
+async function applyMaxCars() {
+  const cars = Math.max(0, Math.min(512, Math.round(Number($('maxCars').value) || 0)));
+  $('maxCarsMsg').textContent = 'Applying…';
+  try {
+    const response = await fetch('/api/render', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({max_cars: cars})});
+    if (!response.ok) throw new Error(await response.text());
+    $('maxCarsMsg').textContent = cars === 0 ? 'Rendering all cars.' : `Rendering at most ${cars} car(s).`;
+    setTimeout(refresh, 400);
+  } catch (error) {
+    $('maxCarsMsg').textContent = 'Could not apply: ' + error.message;
+  }
 }
 
 async function applyBandwidth() {

@@ -108,6 +108,7 @@ struct Agent {
     beammp_launcher: String,
     beammp_state: String,
     beammp_proc: Option<std::process::Child>,
+    max_render_cars: u32,
 }
 
 impl Agent {
@@ -531,6 +532,7 @@ impl Agent {
         println!();
 
         let explicit_public = cfg.public_p2p_endpoint.is_some();
+        let max_render_cars = cfg.max_render_cars;
         let beammp_launcher = find_beammp_launcher(cfg.beammp_launcher.as_deref());
         let beammp_state = if beammp_launcher.is_empty() {
             "not found".to_string()
@@ -574,6 +576,7 @@ impl Agent {
             beammp_launcher,
             beammp_state,
             beammp_proc: None,
+            max_render_cars,
         })
     }
 
@@ -594,6 +597,8 @@ impl Agent {
         dashboard.download_bps = self.node.download_bps();
         dashboard.bands = self.node.bands();
         dashboard.beammp_launcher = self.beammp_launcher.clone();
+        dashboard.max_render_cars = self.max_render_cars;
+        dashboard.rendered_cars = self.rendered_cars() as u32;
         dashboard.beammp_state = if self.connection.is_some() {
             "game connected".to_string()
         } else {
@@ -874,6 +879,15 @@ impl Agent {
                 }
                 web::DashboardAction::LaunchBeamMp => {
                     self.launch_beammp();
+                }
+                web::DashboardAction::SetMaxRenderCars(max_cars) => {
+                    self.max_render_cars = max_cars;
+                    self.enforce_render_cap();
+                    self.log(if max_cars == 0 {
+                        "rendering all remote cars".to_string()
+                    } else {
+                        format!("max remote cars to render: {max_cars}")
+                    });
                 }
             }
         }
@@ -1273,6 +1287,14 @@ impl Agent {
         let name = beam::sanitize_name(&self.cfg.name);
         send_game_text(&self.shared, &format!("Sn{name}"));
 
+        // The local game starts empty; allow the render cap to spawn its
+        // selection into the new game session.
+        for player in self.remotes.values_mut() {
+            for vehicle in player.vehicles.values_mut() {
+                vehicle.injected = false;
+            }
+        }
+
         // Replay every currently visible remote vehicle so a late-joining local
         // game sees the same world the agent already knows about.
         let owners: Vec<PeerId> = self.remotes.keys().copied().collect();
@@ -1586,6 +1608,7 @@ impl Agent {
                     }
                 }
                 self.pending_positions.remove(&(owner, vid));
+                self.enforce_render_cap();
             }
             AppMsg::Control { code, vid, data } => {
                 if &code == b"Oc" {
@@ -1734,6 +1757,9 @@ impl Agent {
             None => return,
         };
         if !injected {
+            if self.max_render_cars > 0 && self.rendered_cars() >= self.max_render_cars as usize {
+                return;
+            }
             send_game_text(
                 &self.shared,
                 &beam::format_spawn(pid, &role, &name, vid, &car),
@@ -1779,31 +1805,71 @@ impl Agent {
     }
 
     fn inject_remote_player(&mut self, owner: &PeerId) {
-        let (pid, name, role, vehicles) = match self.remotes.get(owner) {
-            Some(player) if player.visible => (
-                player.pid,
-                player.name.clone(),
-                player.role.clone(),
-                player
-                    .vehicles
-                    .iter()
-                    .map(|(vid, vehicle)| (*vid, vehicle.car.clone(), vehicle.position.clone()))
-                    .collect::<Vec<_>>(),
-            ),
+        let vehicles: Vec<u16> = match self.remotes.get(owner) {
+            Some(player) if player.visible => player.vehicles.keys().copied().collect(),
             _ => return,
         };
-        for (vid, car, position) in vehicles {
-            if let Some(car) = car {
-                send_game_text(
-                    &self.shared,
-                    &beam::format_spawn(pid, &role, &name, vid, &car),
-                );
-                if let Some(json) = position {
-                    send_game_text(&self.shared, &beam::format_position(pid, vid, &json));
+        for vid in vehicles {
+            self.inject_remote_spawn(*owner, vid);
+            self.inject_remote_position(*owner, vid);
+        }
+    }
+
+    fn rendered_cars(&self) -> usize {
+        self.remotes
+            .values()
+            .flat_map(|player| player.vehicles.values())
+            .filter(|vehicle| vehicle.injected)
+            .count()
+    }
+
+    fn enforce_render_cap(&mut self) {
+        let cap = if self.max_render_cars == 0 {
+            usize::MAX
+        } else {
+            self.max_render_cars as usize
+        };
+        let mut injected: Vec<(PeerId, u16, u8)> = Vec::new();
+        for (owner, player) in &self.remotes {
+            for (vid, vehicle) in &player.vehicles {
+                if vehicle.injected {
+                    injected.push((*owner, *vid, player.pid));
                 }
             }
         }
-        let _ = pid;
+        if injected.len() > cap {
+            injected.sort_by_key(|(_, vid, pid)| (*pid, *vid));
+            for (owner, vid, pid) in injected.into_iter().skip(cap) {
+                send_game_text(&self.shared, &beam::format_delete(pid, vid));
+                if let Some(vehicle) = self
+                    .remotes
+                    .get_mut(&owner)
+                    .and_then(|player| player.vehicles.get_mut(&vid))
+                {
+                    vehicle.injected = false;
+                }
+            }
+        }
+        if self.rendered_cars() >= cap {
+            return;
+        }
+        let missing: Vec<(PeerId, u16)> = self
+            .remotes
+            .iter()
+            .flat_map(|(owner, player)| {
+                player
+                    .vehicles
+                    .iter()
+                    .filter(|(_, vehicle)| !vehicle.injected && vehicle.car.is_some())
+                    .map(move |(vid, _)| (*owner, *vid))
+            })
+            .collect();
+        for (owner, vid) in missing {
+            if self.rendered_cars() >= cap {
+                break;
+            }
+            self.inject_remote_spawn(owner, vid);
+        }
     }
 
     fn remove_remote(&mut self, owner: PeerId, full: bool) {
@@ -1843,6 +1909,7 @@ impl Agent {
                 send_game_text(&self.shared, &format!("L{name} left the server!"));
             }
         }
+        self.enforce_render_cap();
     }
 
     // -----------------------------------------------------------------------

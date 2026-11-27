@@ -75,6 +75,8 @@ pub struct AgentConfig {
     pub open_dashboard: bool,
     /// Optional path to the BeamMP Launcher; auto-detected when unset.
     pub beammp_launcher: Option<String>,
+    /// Maximum remote vehicles spawned into the local game; 0 = all.
+    pub max_render_cars: u32,
 }
 
 impl Default for AgentConfig {
@@ -124,6 +126,7 @@ impl Default for AgentConfig {
             start_delay_ms: 0,
             open_dashboard: true,
             beammp_launcher: None,
+            max_render_cars: 0,
         }
     }
 }
@@ -231,6 +234,11 @@ impl AgentConfig {
                 "--no-open-dashboard" => cfg.open_dashboard = false,
                 "--open-dashboard" => cfg.open_dashboard = true,
                 "--beammp-launcher" => cfg.beammp_launcher = Some(value("--beammp-launcher")?),
+                "--max-render-cars" => {
+                    cfg.max_render_cars = value("--max-render-cars")?
+                        .parse()
+                        .map_err(|_| "--max-render-cars must be a number".to_string())?
+                }
                 "--no-peer-cache" => cfg.peer_cache = false,
                 "--peer-cache" => {
                     cfg.peer_cache = true;
@@ -389,6 +397,7 @@ OPTIONS:
   --no-open-dashboard         Do not open the dashboard in a browser on startup.
   --open-dashboard            Open the dashboard on startup (default).
   --beammp-launcher <PATH>    BeamMP Launcher path for the dashboard button.
+  --max-render-cars <N>       Max remote cars rendered locally (0 = all).
   --max-peers <N>             Max active peers (default 24).
   --max-players <N>           Max players shown to the game (default 32).
   --upload-bps <BYTES/SEC>    Upload target, split 1/3 per radius (default 262144).
