@@ -107,6 +107,7 @@ pub struct RemoteRow {
     pub pid: u8,
     pub visible: bool,
     pub vehicles: usize,
+    pub rendered: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -357,13 +358,14 @@ impl Dashboard {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"id\":\"{}\",\"short\":\"{}\",\"name\":\"{}\",\"pid\":{},\"visible\":{},\"vehicles\":{}}}",
+                "{{\"id\":\"{}\",\"short\":\"{}\",\"name\":\"{}\",\"pid\":{},\"visible\":{},\"vehicles\":{},\"rendered\":{}}}",
                 escape_json(&remote.id),
                 escape_json(&remote.short),
                 escape_json(&remote.name),
                 remote.pid,
                 remote.visible,
-                remote.vehicles
+                remote.vehicles,
+                remote.rendered
             ));
         }
         out.push(']');
@@ -1145,8 +1147,8 @@ function render(d) {
       <td>${p.position.map(x=>Number(x).toFixed(1)).join(', ')}</td>
     </tr>`).join('') : `<tr><td colspan="7" class="no">No peers yet</td></tr>`);
 
-  $('remotes').innerHTML = `<tr><th>Player</th><th>pid</th><th>Vehicles</th><th>Visible</th></tr>` +
-    ((d.remotes||[]).length ? d.remotes.map(r => `<tr><td title="${esc(r.id)}">${esc(r.name)}</td><td>${esc(r.pid)}</td><td>${esc(r.vehicles)}</td><td class="${cls(r.visible)}">${r.visible?'yes':'no'}</td></tr>`).join('') : `<tr><td colspan="4" class="no">No remote players</td></tr>`);
+  $('remotes').innerHTML = `<tr><th>Player</th><th>pid</th><th>Vehicles</th><th>Rendered</th><th>Visible</th></tr>` +
+    ((d.remotes||[]).length ? d.remotes.map(r => `<tr><td title="${esc(r.id)}">${esc(r.name)}</td><td>${esc(r.pid)}</td><td>${esc(r.vehicles)}</td><td class="${r.rendered>0?'ok':'no'}">${esc(r.rendered)}</td><td class="${cls(r.visible)}">${r.visible?'yes':'no'}</td></tr>`).join('') : `<tr><td colspan="5" class="no">No remote players</td></tr>`);
 
   const nat = d.nat || {};
   const ext = nat.external_ip ? `${nat.external_ip}${nat.tcp_external_port?':'+nat.tcp_external_port:''}` : 'not discovered';

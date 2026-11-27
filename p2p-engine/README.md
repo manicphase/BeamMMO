@@ -63,9 +63,11 @@ while BeamMP is already running/connected.
 The **Dynamic radii & bandwidth** panel exposes live upload and download targets
 in KiB/s. They are applied without restarting; each direction's target is split
 equally across its three radii. The same panel has a **Max cars to render**
-control: 0 means all active remote cars, otherwise only that many remote
-vehicles are spawned into the local game. Lowering the cap removes the excess
-cars; raising it injects waiting cars. The API endpoints are `POST /api/session`
+control: 0 means all active remote cars, otherwise only the nearest that many
+remote vehicles are spawned into the local game. The selection is re-evaluated
+every two seconds, and the player roster shows how many cars each peer has
+rendered. Lowering the cap removes the farthest cars; raising it injects waiting
+cars. The API endpoints are `POST /api/session`
 with `{"key":"...","map":"/levels/<level>/info.json"}`, `POST /api/bandwidth`
 with `{"upload_bps":…,"download_bps":…}` (bytes/second), and `POST /api/render`
 with `{"max_cars":N}`. The CLI option is `--max-render-cars N` (0 = all).

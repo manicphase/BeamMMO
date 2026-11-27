@@ -109,6 +109,7 @@ struct Agent {
     beammp_state: String,
     beammp_proc: Option<std::process::Child>,
     max_render_cars: u32,
+    next_render_rebalance: u64,
 }
 
 impl Agent {
@@ -577,6 +578,7 @@ impl Agent {
             beammp_state,
             beammp_proc: None,
             max_render_cars,
+            next_render_rebalance: 0,
         })
     }
 
@@ -707,6 +709,11 @@ impl Agent {
                     pid: player.pid,
                     visible: player.visible,
                     vehicles: player.vehicles.len(),
+                    rendered: player
+                        .vehicles
+                        .values()
+                        .filter(|vehicle| vehicle.injected)
+                        .count() as u32,
                 }
             })
             .collect();
@@ -732,6 +739,10 @@ impl Agent {
             }
             self.handle_dashboard_actions();
             self.poll_beammp();
+            if self.now >= self.next_render_rebalance {
+                self.next_render_rebalance = self.now + 2_000;
+                self.enforce_render_cap();
+            }
             if let Some((key, map)) = self.pending_restart.take() {
                 self.restart_with_session(&key, &map);
             }
@@ -1302,6 +1313,7 @@ impl Agent {
             self.inject_remote_player(&owner);
         }
         self.send_player_list();
+        self.enforce_render_cap();
         println!("[game] sync requested (H) — sent local world state");
     }
 
@@ -1829,42 +1841,59 @@ impl Agent {
         } else {
             self.max_render_cars as usize
         };
-        let mut injected: Vec<(PeerId, u16, u8)> = Vec::new();
+        // Rank every known car by distance from the local player. Only the
+        // nearest `max_render_cars` are allowed into the local game.
+        let mut candidates: Vec<(f32, PeerId, u16, u8)> = Vec::new();
         for (owner, player) in &self.remotes {
+            if !player.visible {
+                continue;
+            }
+            let distance = self
+                .node
+                .peer_snapshot(*owner)
+                .map(|peer| peer.distance)
+                .unwrap_or(f32::MAX);
             for (vid, vehicle) in &player.vehicles {
-                if vehicle.injected {
-                    injected.push((*owner, *vid, player.pid));
+                if vehicle.car.is_some() {
+                    candidates.push((distance, *owner, *vid, player.pid));
                 }
             }
         }
-        if injected.len() > cap {
-            injected.sort_by_key(|(_, vid, pid)| (*pid, *vid));
-            for (owner, vid, pid) in injected.into_iter().skip(cap) {
-                send_game_text(&self.shared, &beam::format_delete(pid, vid));
-                if let Some(vehicle) = self
-                    .remotes
-                    .get_mut(&owner)
-                    .and_then(|player| player.vehicles.get_mut(&vid))
-                {
-                    vehicle.injected = false;
-                }
-            }
-        }
-        if self.rendered_cars() >= cap {
-            return;
-        }
-        let missing: Vec<(PeerId, u16)> = self
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+        let chosen: std::collections::HashSet<(PeerId, u16)> = candidates
+            .iter()
+            .take(cap)
+            .map(|(_, owner, vid, _)| (*owner, *vid))
+            .collect();
+
+        // Remove cars that fell outside the nearest set.
+        let injected: Vec<(PeerId, u16, u8)> = self
             .remotes
             .iter()
             .flat_map(|(owner, player)| {
                 player
                     .vehicles
                     .iter()
-                    .filter(|(_, vehicle)| !vehicle.injected && vehicle.car.is_some())
-                    .map(move |(vid, _)| (*owner, *vid))
+                    .filter(|(_, vehicle)| vehicle.injected)
+                    .map(move |(vid, _)| (*owner, *vid, player.pid))
             })
             .collect();
-        for (owner, vid) in missing {
+        for (owner, vid, pid) in injected {
+            if chosen.contains(&(owner, vid)) {
+                continue;
+            }
+            send_game_text(&self.shared, &beam::format_delete(pid, vid));
+            if let Some(vehicle) = self
+                .remotes
+                .get_mut(&owner)
+                .and_then(|player| player.vehicles.get_mut(&vid))
+            {
+                vehicle.injected = false;
+            }
+        }
+
+        // Spawn the nearest cars that are not in the game yet.
+        for (_, owner, vid, _) in candidates {
             if self.rendered_cars() >= cap {
                 break;
             }
