@@ -68,6 +68,9 @@ pub struct AgentConfig {
     pub private_mode: bool,
     /// Account token accepted by the hub for private mode.
     pub hub_token: Option<String>,
+    /// Internal: delay binding after a dashboard-triggered restart on platforms
+    /// without exec(), so the previous process releases its sockets.
+    pub start_delay_ms: u64,
 }
 
 impl Default for AgentConfig {
@@ -114,6 +117,7 @@ impl Default for AgentConfig {
             seed_only: false,
             private_mode: false,
             hub_token: None,
+            start_delay_ms: 0,
         }
     }
 }
@@ -232,6 +236,11 @@ impl AgentConfig {
                     cfg.download_bps = value("--download-bps")?
                         .parse()
                         .map_err(|_| "--download-bps must be bytes/second".to_string())?
+                }
+                "--start-delay-ms" => {
+                    cfg.start_delay_ms = value("--start-delay-ms")?
+                        .parse()
+                        .map_err(|_| "--start-delay-ms must be milliseconds".to_string())?
                 }
                 "--no-band-adaptation" => cfg.band_adaptation = false,
                 "--band-adaptation" => cfg.band_adaptation = true,

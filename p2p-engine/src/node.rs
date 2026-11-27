@@ -553,6 +553,7 @@ impl Node {
         self.config.upload_bps = bps.max(1);
         self.bucket
             .set_rate(self.config.upload_bps, self.config.burst_bytes);
+        self.upload_radii.set_total_bps(self.config.upload_bps);
     }
 
     /// Change the download target at runtime.

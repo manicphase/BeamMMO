@@ -25,6 +25,8 @@ const MAX_LOGS: usize = 250;
 pub enum DashboardAction {
     AddBootstrap(String),
     OpenInternet,
+    SetBandwidth { upload_bps: u32, download_bps: u32 },
+    SwitchSession { key: String, map: String },
 }
 
 pub type Actions = Arc<Mutex<VecDeque<DashboardAction>>>;
@@ -555,6 +557,81 @@ fn handle_client(
                 head_only,
             )
         }
+        ("POST", "/api/bandwidth") => {
+            let upload = json_u64(&body, "upload_bps");
+            let download = json_u64(&body, "download_bps");
+            let Some(upload) = upload
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0)
+            else {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"expected positive integer upload_bps"}"#,
+                    head_only,
+                );
+            };
+            let Some(download) = download
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0)
+            else {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"expected positive integer download_bps"}"#,
+                    head_only,
+                );
+            };
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::SetBandwidth {
+                    upload_bps: upload,
+                    download_bps: download,
+                });
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
+        ("POST", "/api/session") => {
+            let key = json_string(&body, "key")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let map = json_string(&body, "map")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let key_ok = !key.is_empty() && key.len() <= 64 && key.chars().all(|c| !c.is_control());
+            let map_ok = map.starts_with("/levels/")
+                && map.ends_with("/info.json")
+                && !map.contains("..")
+                && map.len() <= 200;
+            if !key_ok || !map_ok {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"expected key (<=64 chars) and map /levels/<level>/info.json"}"#,
+                    head_only,
+                );
+            }
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::SwitchSession { key, map });
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
         ("GET" | "HEAD", _) => respond(
             &mut stream,
             "404 Not Found",
@@ -580,6 +657,21 @@ fn clean_bootstrap_address(raw: &str) -> Option<String> {
         return None;
     }
     Some(address.to_string())
+}
+
+fn json_u64(body: &[u8], key: &str) -> Option<u64> {
+    let text = std::str::from_utf8(body).ok()?;
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = &text[start..];
+    let colon = rest.find(':')?;
+    let value = rest[colon + 1..].trim_start();
+    let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
 }
 
 fn json_string(body: &[u8], key: &str) -> Option<String> {
@@ -665,6 +757,15 @@ tr:last-child td{border-bottom:0}
 .panel .k{font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:var(--dim);margin:4px 0 6px}
 #bootCmd{min-height:20px}
 #bootMsg{min-height:18px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:7px 0}
+input,select,button{background:#0d1117;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit}
+button{cursor:pointer}
+button:hover{border-color:var(--blue)}
+input:disabled{opacity:.45}
+select{min-width:250px}
+.muted{color:var(--dim)}
+#sessionMsg,#bwMsg{min-height:17px}
+.bwrow .k{display:inline;margin:0}
 </style>
 </head>
 <body>
@@ -677,6 +778,24 @@ tr:last-child td{border-bottom:0}
 </header>
 <main>
   <section class="cards" id="cards"></section>
+  <section class="panel" id="sessionPanel">
+    <h2>Public session by level</h2>
+    <div class="row">
+      <span class="k">Level</span>
+      <select id="levelSelect" onchange="levelChanged()"></select>
+      <span id="publicKey" class="sub"></span>
+    </div>
+    <label class="row" style="cursor:pointer">
+      <input type="checkbox" id="privateToggle" onchange="privateChanged()">
+      Use a different key for a private session
+    </label>
+    <div class="row">
+      <input id="privateKey" disabled placeholder="private session key" oninput="updateSessionLabels()">
+      <button id="sessionApply" onclick="applySession()">Switch session</button>
+      <span id="sessionMsg" class="sub"></span>
+    </div>
+    <small class="muted">Public sessions use the level's own name as the key. Switching restarts the agent and reconnects BeamMP to the new level.</small>
+  </section>
   <section class="panel" id="bootstrapPanel">
     <h2>Bootstrap &amp; internet</h2>
     <div class="grid2">
@@ -701,7 +820,14 @@ tr:last-child td{border-bottom:0}
     <div class="panel"><h2>Peers</h2><div style="overflow:auto"><table id="peers"></table></div></div>
     <div class="panel"><h2>Session</h2><div id="session" class="sub"></div><h2 style="margin-top:14px">Vehicles</h2><div id="vehicles" class="sub"></div></div>
   </section>
-  <section class="panel"><h2>Dynamic radii &amp; bandwidth</h2><div id="bands"></div></section>
+  <section class="panel"><h2>Dynamic radii &amp; bandwidth</h2>
+    <div class="row bwrow">
+      <span class="k">Upload target</span><input id="upBps" type="number" min="1" step="16" style="width:110px"> KiB/s
+      <span class="k">Download target</span><input id="downBps" type="number" min="1" step="16" style="width:110px"> KiB/s
+      <button onclick="applyBandwidth()">Apply targets</button>
+      <span id="bwMsg" class="sub"></span>
+    </div>
+    <div id="bands"></div></section>
   <section class="grid2">
     <div class="panel"><h2>Player roster</h2><div style="overflow:auto"><table id="remotes"></table></div></div>
     <div class="panel"><h2>Router / NAT</h2><div id="nat" class="sub"></div></div>
@@ -719,8 +845,102 @@ let lastLogLength = 0;
 
 function card(k, v, s='') { return `<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div><div class="s">${esc(s)}</div></div>`; }
 
+const LEVELS = [
+  ['italy','Italy'], ['gridmap_v2','Gridmap v2'], ['west_coast_usa','West Coast USA'],
+  ['east_coast_usa','East Coast USA'], ['johnson_valley','Johnson Valley'], ['utah','Utah'],
+  ['hirochi_raceway','Hirochi Raceway'], ['jungle_rock_island','Jungle Rock Island'],
+  ['small_island','Small Island'], ['glow_city','Glow City'], ['derby','Derby'],
+  ['Cliff','Cliff'], ['Industrial','Industrial'], ['automation_test_track','Automation Test Track'],
+  ['driver_training','Driver Training'], ['garage_v2','Garage v2'], ['showroom_v2','Showroom v2'],
+  ['smallgrid','Small Grid'], ['template','Template']
+];
+let sessionInitialized = false;
+
+function levelIdFromMap(map) {
+  const match = String(map || '').match(/^\/levels\/([^/]+)\//);
+  return match ? match[1] : '';
+}
+
+function initSession(d) {
+  const current = levelIdFromMap(d.map) || 'italy';
+  if (!LEVELS.some(([id]) => id === current)) LEVELS.unshift([current, current]);
+  $('levelSelect').innerHTML = LEVELS.map(([id, name]) => `<option value="${esc(id)}">${esc(name)} (${esc(id)})</option>`).join('');
+  $('levelSelect').value = current;
+  const currentKey = (d.bootstrap && d.bootstrap.key) || current;
+  $('privateToggle').checked = currentKey !== current;
+  $('privateKey').value = currentKey;
+  privateChanged();
+}
+
+function levelChanged() {
+  const level = $('levelSelect').value;
+  if (!$('privateToggle').checked) $('privateKey').value = level;
+  updateSessionLabels();
+}
+
+function privateChanged() {
+  const level = $('levelSelect').value;
+  $('privateKey').disabled = !$('privateToggle').checked;
+  if ($('privateToggle').checked && !$('privateKey').value.trim()) $('privateKey').value = level + '-private';
+  if (!$('privateToggle').checked) $('privateKey').value = level;
+  updateSessionLabels();
+}
+
+function updateSessionLabels() {
+  const level = $('levelSelect').value;
+  if ($('privateToggle').checked) {
+    const key = $('privateKey').value.trim();
+    $('publicKey').textContent = 'Private key: ' + (key || '(enter a key)');
+  } else {
+    $('publicKey').textContent = 'Public key: ' + level;
+  }
+}
+
+async function applySession() {
+  const level = $('levelSelect').value;
+  const map = '/levels/' + level + '/info.json';
+  const isPrivate = $('privateToggle').checked;
+  const key = isPrivate ? $('privateKey').value.trim() : level;
+  if (!key) { $('sessionMsg').textContent = 'Enter a private session key.'; return; }
+  if (isPrivate && key === level && !confirm('That key is the public level key. Continue anyway?')) return;
+  $('sessionApply').disabled = true;
+  $('sessionMsg').textContent = 'Switching to ' + level + ' (' + key + ')…';
+  try {
+    const response = await fetch('/api/session', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, map})});
+    if (!response.ok) throw new Error(await response.text());
+    $('sessionMsg').textContent = 'Restarting agent; BeamMP will reconnect to ' + level + '.';
+    setTimeout(() => location.reload(), 3500);
+  } catch (error) {
+    $('sessionApply').disabled = false;
+    $('sessionMsg').textContent = 'Could not switch: ' + error.message;
+  }
+}
+
+function renderBandwidth(d) {
+  const up = $('upBps'), down = $('downBps');
+  if (document.activeElement !== up) up.value = Math.max(1, Math.round(Number(d.upload_bps || 0) / 1024));
+  if (document.activeElement !== down) down.value = Math.max(1, Math.round(Number(d.download_bps || 0) / 1024));
+}
+
+async function applyBandwidth() {
+  const up = Math.round(Number($('upBps').value) * 1024);
+  const down = Math.round(Number($('downBps').value) * 1024);
+  if (!(up > 0) || !(down > 0)) { $('bwMsg').textContent = 'Enter positive KiB/s values.'; return; }
+  $('bwMsg').textContent = 'Applying…';
+  try {
+    const response = await fetch('/api/bandwidth', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({upload_bps: up, download_bps: down})});
+    if (!response.ok) throw new Error(await response.text());
+    $('bwMsg').textContent = 'Targets applied.';
+    setTimeout(refresh, 400);
+  } catch (error) {
+    $('bwMsg').textContent = 'Could not apply: ' + error.message;
+  }
+}
+
 function render(d) {
   $('name').textContent = d.name;
+  if (!sessionInitialized && d.map) { initSession(d); sessionInitialized = true; }
+  renderBandwidth(d);
   $('mode').textContent = d.mode;
   $('uptime').textContent = 'up ' + fmtDur(d.uptime_ms);
   const st = d.stats;
@@ -835,6 +1055,20 @@ mod tests {
         let json = dashboard.to_json();
         assert!(json.contains(r#""name":"a\"b\\c\n""#));
         assert!(!json.contains('\n'));
+    }
+
+    #[test]
+    fn json_u64_parses_bandwidth_numbers() {
+        assert_eq!(
+            json_u64(br#"{"upload_bps": 131072}"#, "upload_bps"),
+            Some(131072)
+        );
+        assert_eq!(
+            json_u64(br#"{"download_bps": 1048576}"#, "download_bps"),
+            Some(1048576)
+        );
+        assert_eq!(json_u64(br#"{"upload_bps": 0}"#, "upload_bps"), Some(0));
+        assert_eq!(json_u64(br#"{"upload_bps": nope}"#, "upload_bps"), None);
     }
 
     #[test]

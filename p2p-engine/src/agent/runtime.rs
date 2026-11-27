@@ -104,10 +104,14 @@ struct Agent {
     fast_udp_port: u16,
     explicit_public: bool,
     now: u64,
+    pending_restart: Option<(String, String)>,
 }
 
 impl Agent {
     fn start(cfg: AgentConfig) -> Result<Self, String> {
+        if cfg.start_delay_ms > 0 {
+            thread::sleep(Duration::from_millis(cfg.start_delay_ms.min(5_000)));
+        }
         // A seed-only agent exists purely to bootstrap/relay for other players;
         // it does not need (and should not occupy) a game-facing port.
         let game = if cfg.seed_only {
@@ -550,6 +554,7 @@ impl Agent {
             fast_udp_port,
             explicit_public,
             now: 0,
+            pending_restart: None,
         })
     }
 
@@ -696,6 +701,9 @@ impl Agent {
                 self.apply_nat_report(report);
             }
             self.handle_dashboard_actions();
+            if let Some((key, map)) = self.pending_restart.take() {
+                self.restart_with_session(&key, &map);
+            }
 
             let events = self.node.tick(self.now);
             for event in events {
@@ -819,6 +827,93 @@ impl Agent {
                     } else {
                         self.log("opening public hosting failed: NAT worker is not running");
                     }
+                }
+                web::DashboardAction::SetBandwidth {
+                    upload_bps,
+                    download_bps,
+                } => {
+                    self.cfg.upload_bps = upload_bps;
+                    self.cfg.download_bps = download_bps;
+                    self.node.set_upload_bps(upload_bps);
+                    self.node.set_download_bps(download_bps);
+                    self.log(format!(
+                        "bandwidth targets set: upload {} KiB/s, download {} KiB/s",
+                        upload_bps / 1024,
+                        download_bps / 1024
+                    ));
+                }
+                web::DashboardAction::SwitchSession { key, map } => {
+                    self.log(format!("switching session to key '{key}' on {map}"));
+                    self.pending_restart = Some((key, map));
+                }
+            }
+        }
+    }
+
+    fn restart_with_session(&self, key: &str, map: &str) -> ! {
+        // Give the HTTP handler a moment to flush the 202 response.
+        thread::sleep(Duration::from_millis(250));
+        let mut original: Vec<String> = std::env::args().skip(1).collect();
+        let mut args = Vec::with_capacity(original.len() + 10);
+        let mut i = 0;
+        while i < original.len() {
+            let arg = &original[i];
+            let skip = matches!(
+                arg.as_str(),
+                "--key"
+                    | "--map"
+                    | "--upload-bps"
+                    | "--bandwidth"
+                    | "--download-bps"
+                    | "--start-delay-ms"
+            );
+            if skip {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--key=")
+                || arg.starts_with("--map=")
+                || arg.starts_with("--upload-bps=")
+                || arg.starts_with("--bandwidth=")
+                || arg.starts_with("--download-bps=")
+                || arg.starts_with("--start-delay-ms=")
+            {
+                i += 1;
+                continue;
+            }
+            args.push(arg.clone());
+            i += 1;
+        }
+        args.push("--key".to_string());
+        args.push(key.to_string());
+        args.push("--map".to_string());
+        args.push(map.to_string());
+        args.push("--upload-bps".to_string());
+        args.push(self.cfg.upload_bps.to_string());
+        args.push("--download-bps".to_string());
+        args.push(self.cfg.download_bps.to_string());
+        #[cfg(windows)]
+        {
+            args.push("--start-delay-ms".to_string());
+            args.push("700".to_string());
+        }
+        original.clear();
+        let exe =
+            std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("beam-p2p-agent"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let error = std::process::Command::new(exe).args(&args).exec();
+            eprintln!("[agent] restart failed: {error}");
+            std::process::exit(1);
+        }
+        #[cfg(not(unix))]
+        {
+            match std::process::Command::new(exe).args(&args).spawn() {
+                Ok(_) => std::process::exit(0),
+                Err(error) => {
+                    eprintln!("[agent] restart failed: {error}");
+                    std::process::exit(1);
                 }
             }
         }
