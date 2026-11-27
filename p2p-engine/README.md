@@ -42,6 +42,22 @@ by the real [BeamMP-Server](https://github.com/BeamMP/BeamMP-Server),
   every peer frame through the hub. Accounts for the proxy are toggleable at
   runtime.
 
+### Dashboard session & bandwidth controls
+
+The dashboard's **Public session by level** panel lists BeamNG levels. A public
+session uses the level's own name as its key (`italy`, `gridmap_v2`, …). Tick
+**Use a different key for a private session** to enter a custom key; that
+session is not keyed by the level name and is effectively private-by-key.
+Switching restarts the agent so the new key/map takes effect, and BeamMP
+reconnects to the new level. Public sessions are level-keyed, not discovered
+from a central directory.
+
+The **Dynamic radii & bandwidth** panel exposes live upload and download targets
+in KiB/s. They are applied without restarting; each direction's target is split
+equally across its three radii. The API endpoints are `POST /api/session` with
+`{"key":"...","map":"/levels/<level>/info.json"}` and `POST /api/bandwidth`
+with `{"upload_bps":…,"download_bps":…}` (bytes/second).
+
 ---
 
 ## How it works
