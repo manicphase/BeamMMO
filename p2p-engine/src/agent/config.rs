@@ -8,7 +8,7 @@ pub struct AgentConfig {
     pub key: String,
     pub name: String,
     pub role: String,
-    /// BeamNG level, e.g. `/levels/gridmap_v2/info.json`.
+    /// BeamNG level, e.g. `/levels/italy/info.json`.
     pub map: String,
     /// TCP+UDP port the BeamMP launcher connects to (the "server" port).
     pub game_port: u16,
@@ -73,10 +73,10 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            key: "beam-mmo-default".to_string(),
+            key: "italy".to_string(),
             name: "Player".to_string(),
             role: "USER".to_string(),
-            map: "/levels/gridmap_v2/info.json".to_string(),
+            map: "/levels/italy/info.json".to_string(),
             game_port: 30814,
             p2p_port: 41255,
             p2p_udp_port: 59076,
@@ -344,7 +344,7 @@ OPTIONS:
   --key <KEY>                 Session/map key. Must match across the swarm.
   --name <NAME>               Player name shown in game (default: Player).
   --role <ROLE>               Player role string (default: USER).
-  --map <MAP>                 BeamNG level, e.g. /levels/gridmap_v2/info.json.
+  --map <MAP>                 BeamNG level, e.g. /levels/italy/info.json.
   --port <PORT>               Game-facing TCP+UDP port (default 30814).
   --p2p-port <PORT>           P2P TCP port (default 41255; 0 = random).
   --p2p-udp-port <PORT>       P2P UDP port (default 59076; 0 = random).
@@ -385,12 +385,12 @@ OPTIONS:
   -h, --help                  Show this help.
 
 EXAMPLES:
-  Host:    beam-p2p-agent --host --name Alice --key mymap --p2p-port 30815
+  Host:    beam-p2p-agent --host --name Alice --key italy --p2p-port 30815
            -> prints P2P_ENDPOINT=<your-lan-ip>:30815
-  Joiner:  beam-p2p-agent --name Bob --key mymap --seed 192.168.1.5:30815
+  Joiner:  beam-p2p-agent --name Bob --key italy --seed 192.168.1.5:30815
 
   Then, in each game: BeamMP -> Direct Connect -> 127.0.0.1:30814.
-  Public relay: beam-p2p-agent --seed-only --key mymap --p2p-port 30815
+  Public relay: beam-p2p-agent --seed-only --key italy --p2p-port 30815
 
 NOTES:
   * Run the BeamMP Launcher on the same machine as the agent.

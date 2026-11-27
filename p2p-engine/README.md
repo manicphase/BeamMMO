@@ -21,6 +21,9 @@ by the real [BeamMP-Server](https://github.com/BeamMP/BeamMP-Server),
 > the launcher's handshake, UDP magic, map and sync packets all match. See
 > [Testing](#testing).
 
+> **Default lobby:** session key `italy`, map `/levels/italy/info.json`.
+> These are the agent defaults, and the guest start scripts use them.
+
 **Added on top of the original engine**
 
 * **Live web dashboard** at `http://127.0.0.1:8420/` (peers, directional tiers,
@@ -239,8 +242,8 @@ Host:
 
 ```bash
 ./target/release/beam-p2p-agent \
-  --host --name Alice --key mymap \
-  --map /levels/gridmap_v2/info.json \
+  --host --name Alice --key italy \
+  --map /levels/italy/info.json \
   --p2p-port 30815
 ```
 
@@ -264,8 +267,8 @@ Each other player starts an agent with the host's endpoint:
 
 ```bash
 ./target/release/beam-p2p-agent \
-  --name Bob --key mymap \
-  --map /levels/gridmap_v2/info.json \
+  --name Bob --key italy \
+  --map /levels/italy/info.json \
   --seed 192.168.1.5:30815
 ```
 
@@ -298,10 +301,10 @@ id) is.
 
   ```bash
   # On the VPS (no game needed, no game port bound):
-  ./beam-p2p-agent --seed-only --key mymap --p2p-port 30815 \
+  ./beam-p2p-agent --seed-only --key italy --p2p-port 30815 \
     --upload-bps 2000000 --download-bps 4000000
   # Players:
-  ./beam-p2p-agent --name Bob --key mymap --seed <vps-ip>:30815
+  ./beam-p2p-agent --name Bob --key italy --seed <vps-ip>:30815
   ```
 
   The seed still needs its P2P TCP port open to the internet (and its UDP port
@@ -342,7 +345,7 @@ cargo build --release --bin beam-p2p-hub
   --public-url https://hub.example.com \
   --http-bind 127.0.0.1 --http-port 8080 \
   --state-dir /var/lib/beammo-hub \
-  --key mymap --map /levels/gridmap_v2/info.json
+  --key italy --map /levels/italy/info.json
 ```
 
 The P2P port must be reachable from the internet. The HTTP API is meant to run
@@ -373,7 +376,7 @@ curl -X POST https://hub.example.com/api/register \
 
 export BEAM_HUB_TOKEN='the-token'
 ./target/release/beam-p2p-agent --seed hub.example.com:30815 \
-  --key mymap --map /levels/gridmap_v2/info.json --private
+  --key italy --map /levels/italy/info.json --private
 ```
 
 `--private` (`--hide-ip`) does all of the following:
@@ -439,10 +442,10 @@ with `POST /api/admin/revoke {"name":"alice"}`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--key <KEY>` | `beam-mmo-default` | Session key; must match across the swarm. |
+| `--key <KEY>` | `italy` | Session key; must match across the swarm. |
 | `--name <NAME>` | `Player` | Name shown in game (printable ASCII). |
 | `--role <ROLE>` | `USER` | BeamMP role string (alphanumeric). |
-| `--map <MAP>` | `/levels/gridmap_v2/info.json` | BeamNG level path. |
+| `--map <MAP>` | `/levels/italy/info.json` | BeamNG level path. |
 | `--port <PORT>` | `30814` | Local TCP+UDP port the BeamMP Launcher connects to. |
 | `--p2p-port <PORT>` | `41255` | TCP port for agent-to-agent traffic (`0` = random). |
 | `--public-endpoint <IP:PORT>` | guessed LAN IP | Endpoint other agents should dial. |

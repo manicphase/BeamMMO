@@ -50,8 +50,8 @@ pub struct HubConfig {
 impl Default for HubConfig {
     fn default() -> Self {
         Self {
-            key: "beam-mmo-default".to_string(),
-            map: "/levels/gridmap_v2/info.json".to_string(),
+            key: "italy".to_string(),
+            map: "/levels/italy/info.json".to_string(),
             name: "BeamMMO Hub".to_string(),
             p2p_bind: "0.0.0.0".to_string(),
             p2p_port: 30815,
