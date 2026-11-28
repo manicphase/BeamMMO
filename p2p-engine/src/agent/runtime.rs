@@ -549,6 +549,17 @@ impl Agent {
             dashboard.beammp_state = beammp_state.clone();
         }
         if let Some(user_path) = beamng_user_path() {
+            match install_beammp_fork(&user_path) {
+                Ok(true) => {
+                    println!("  BeamMP client  : queue fork installed");
+                    web::push_log(&logs, "BeamMP client queue fork installed");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    println!("  BeamMP client  : fork not installed: {error}");
+                    web::push_log(&logs, format!("BeamMP client fork not installed: {error}"));
+                }
+            }
             match ensure_autoqueue_mod(&user_path) {
                 Ok(true) => {
                     println!("  BeamNG autoqueue : installed in {}", user_path.display());
@@ -1019,6 +1030,7 @@ impl Agent {
         }
         let path = std::path::Path::new(&self.beammp_launcher);
         let mut command = std::process::Command::new(path);
+        command.arg("--no-download");
         if let Some(parent) = path.parent() {
             command.current_dir(parent);
         }
@@ -2615,38 +2627,152 @@ fn beamng_log_path() -> Option<std::path::PathBuf> {
 /// the "Events queued" button. This tiny extra BeamNG mod calls the client's own
 /// queue flush every 250 ms, independent of speed. It is separate from the
 /// BeamMP mod, so the BeamMP Launcher will not overwrite it.
+fn install_beammp_fork(user_path: &std::path::Path) -> Result<bool, String> {
+    let bytes = include_bytes!("../../assets/beammp-autoqueue.zip");
+    let dir = user_path.join("mods").join("multiplayer");
+    let path = dir.join("beammp.zip");
+    if std::fs::read(&path)
+        .map(|old| old == bytes)
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 fn ensure_autoqueue_mod(user_path: &std::path::Path) -> Result<bool, String> {
-    let mod_dir = user_path
-        .join("mods")
-        .join("unpacked")
-        .join("beammo_autoqueue");
-    let ext_dir = mod_dir.join("lua").join("ge").join("extensions");
-    std::fs::create_dir_all(&ext_dir).map_err(|error| error.to_string())?;
-    let mod_script = "extensions.load(\"beammo_autoqueue\")\n";
+    let mods_dir = user_path.join("mods");
+    let zip_path = mods_dir.join("beammo_autoqueue.zip");
+    let mod_script = "extensions.load(\"beammoautoqueue\")\nif setExtensionUnloadMode then setExtensionUnloadMode(\"beammoautoqueue\", \"manual\") end\n";
     let extension = r#"local M = {}
 local timer = 0
+local noted = false
+
+local function note(message)
+  local path = (os.getenv("TMPDIR") or "/tmp") .. "/beammo_autoqueue.log"
+  local f = io.open(path, "a")
+  if f then f:write(os.date("%H:%M:%S") .. " " .. message .. "\n") f:close() end
+end
+
+note("module loaded; MPVehicleGE=" .. tostring(MPVehicleGE) .. " apply=" .. tostring(MPVehicleGE and MPVehicleGE.applyQueuedEvents))
 
 function M.onPreRender(dt)
   if not MPVehicleGE or not MPVehicleGE.applyQueuedEvents then return end
+  if not noted then noted = true; note("extension active") end
   timer = timer + (dt or 0)
   if timer >= 0.25 then
     timer = 0
     MPVehicleGE.applyQueuedEvents()
+    note("flushed")
   end
 end
 
 return M
 "#;
-    let mut changed = false;
-    for (path, contents) in [
-        (mod_dir.join("modScript.lua"), mod_script),
-        (ext_dir.join("beammo_autoqueue.lua"), extension),
-    ] {
-        let current = std::fs::read_to_string(&path).unwrap_or_default();
-        if current != contents {
-            std::fs::write(&path, contents).map_err(|error| error.to_string())?;
-            changed = true;
-        }
+    let bytes = build_zip(&[
+        ("scripts/modScript.lua", mod_script.as_bytes()),
+        (
+            "lua/ge/extensions/beammoautoqueue.lua",
+            extension.as_bytes(),
+        ),
+    ])?;
+    std::fs::create_dir_all(&mods_dir).map_err(|error| error.to_string())?;
+    let changed = std::fs::read(&zip_path)
+        .map(|old| old != bytes)
+        .unwrap_or(true);
+    if changed {
+        std::fs::write(&zip_path, &bytes).map_err(|error| error.to_string())?;
     }
-    Ok(changed)
+    let unpacked = mods_dir.join("unpacked").join("beammo_autoqueue");
+    if unpacked.exists() {
+        let _ = std::fs::remove_dir_all(&unpacked);
+    }
+    if set_autoqueue_db(&mods_dir)? {
+        Ok(true)
+    } else {
+        Ok(changed)
+    }
+}
+
+fn build_zip(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let crc = crc32fast::hash(data);
+        let offset = out.len() as u32;
+        // Local file header, stored (no compression).
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        // Central directory entry.
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
+}
+
+fn set_autoqueue_db(mods_dir: &std::path::Path) -> Result<bool, String> {
+    let db_path = mods_dir.join("db.json");
+    let text = std::fs::read_to_string(&db_path)
+        .unwrap_or_else(|_| "{\"header\":{\"version\":1.1},\"mods\":{}}".to_string());
+    let mut root: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|_| serde_json::json!({"header":{"version":1.1},"mods":{}}));
+    let entry = serde_json::json!({
+        "active": true,
+        "modname": "beammo_autoqueue",
+        "dirname": "/mods/",
+        "filename": "beammo_autoqueue.zip",
+        "fullpath": "/mods/beammo_autoqueue.zip",
+        "modType": "unknown"
+    });
+    let mods = root
+        .get_mut("mods")
+        .and_then(|value| value.as_object_mut())
+        .ok_or_else(|| "mods/db.json has no mods object".to_string())?;
+    let current = mods.get("beammo_autoqueue");
+    if current == Some(&entry) {
+        return Ok(false);
+    }
+    mods.insert("beammo_autoqueue".to_string(), entry);
+    let serialized = serde_json::to_string_pretty(&root).map_err(|error| error.to_string())?;
+    std::fs::write(&db_path, serialized).map_err(|error| error.to_string())?;
+    Ok(true)
 }
