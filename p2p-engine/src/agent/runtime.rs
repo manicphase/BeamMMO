@@ -548,6 +548,19 @@ impl Agent {
             dashboard.beammp_launcher = beammp_launcher.clone();
             dashboard.beammp_state = beammp_state.clone();
         }
+        if let Some(user_path) = beamng_user_path() {
+            match ensure_autoqueue_mod(&user_path) {
+                Ok(true) => {
+                    println!("  BeamNG autoqueue : installed in {}", user_path.display());
+                    web::push_log(&logs, "BeamNG autoqueue extension installed");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    println!("  BeamNG autoqueue : not installed: {error}");
+                    web::push_log(&logs, format!("BeamNG autoqueue not installed: {error}"));
+                }
+            }
+        }
         Ok(Self {
             cfg,
             shared,
@@ -2565,13 +2578,12 @@ fn read_beamng_fps() -> Option<(f32, u64)> {
     latest.map(|fps| (fps, age_s))
 }
 
-fn beamng_log_path() -> Option<std::path::PathBuf> {
+fn beamng_user_path() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let home = std::env::var_os("HOME")?;
-        let path = std::path::PathBuf::from(home)
-            .join(".local/share/BeamNG/BeamNG.drive/current/beamng.log");
-        if path.is_file() {
+        let path = std::path::PathBuf::from(home).join(".local/share/BeamNG/BeamNG.drive/current");
+        if path.is_dir() {
             return Some(path);
         }
     }
@@ -2581,11 +2593,60 @@ fn beamng_log_path() -> Option<std::path::PathBuf> {
         let path = std::path::PathBuf::from(local)
             .join("BeamNG")
             .join("BeamNG.drive")
-            .join("current")
-            .join("beamng.log");
-        if path.is_file() {
+            .join("current");
+        if path.is_dir() {
             return Some(path);
         }
     }
     None
+}
+
+fn beamng_log_path() -> Option<std::path::PathBuf> {
+    let path = beamng_user_path()?.join("beamng.log");
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// BeamMP's client only auto-applies the vehicle/event queue while the player
+/// is under `queueApplySpeed` (default 2 m/s). Driving keeps new players behind
+/// the "Events queued" button. This tiny extra BeamNG mod calls the client's own
+/// queue flush every 250 ms, independent of speed. It is separate from the
+/// BeamMP mod, so the BeamMP Launcher will not overwrite it.
+fn ensure_autoqueue_mod(user_path: &std::path::Path) -> Result<bool, String> {
+    let mod_dir = user_path
+        .join("mods")
+        .join("unpacked")
+        .join("beammo_autoqueue");
+    let ext_dir = mod_dir.join("lua").join("ge").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|error| error.to_string())?;
+    let mod_script = "extensions.load(\"beammo_autoqueue\")\n";
+    let extension = r#"local M = {}
+local timer = 0
+
+function M.onPreRender(dt)
+  if not MPVehicleGE or not MPVehicleGE.applyQueuedEvents then return end
+  timer = timer + (dt or 0)
+  if timer >= 0.25 then
+    timer = 0
+    MPVehicleGE.applyQueuedEvents()
+  end
+end
+
+return M
+"#;
+    let mut changed = false;
+    for (path, contents) in [
+        (mod_dir.join("modScript.lua"), mod_script),
+        (ext_dir.join("beammo_autoqueue.lua"), extension),
+    ] {
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if current != contents {
+            std::fs::write(&path, contents).map_err(|error| error.to_string())?;
+            changed = true;
+        }
+    }
+    Ok(changed)
 }

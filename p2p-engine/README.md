@@ -82,6 +82,17 @@ with `{"key":"...","map":"/levels/<level>/info.json"}`, `POST /api/bandwidth`
 with `{"upload_bps":…,"download_bps":…}` (bytes/second), and `POST /api/render`
 with `{"max_cars":N}`. The CLI option is `--max-render-cars N` (0 = all).
 
+### BeamMP event-queue auto-apply
+
+BeamMP's client only auto-applies its vehicle/event queue while the player is
+below `queueApplySpeed` (2 m/s by default). While driving, new players wait
+behind the in-game **Events queued** button. The agent installs a separate
+BeamNG extension at
+`mods/unpacked/beammo_autoqueue/` which calls
+`MPVehicleGE.applyQueuedEvents()` every 250 ms regardless of speed. It is a
+separate mod, so the BeamMP Launcher does not overwrite it. This removes the
+manual join/queue button without forking the BeamMP client.
+
 ---
 
 ## How it works
