@@ -132,6 +132,7 @@ pub struct Dashboard {
     pub fps_age_s: u64,
     pub game_feed_age_ms: u64,
     pub game_feed_rate: f32,
+    pub game_feed_rate_5s: f32,
     pub peer_max_age_s: u64,
     pub public_endpoint: String,
     pub uptime_ms: u64,
@@ -213,9 +214,10 @@ impl Dashboard {
             None => out.push_str("\"fps\":null,\"fps_age_s\":0,"),
         }
         out.push_str(&format!(
-            "\"game_feed_age_ms\":{},\"game_feed_rate\":{},\"peer_max_age_s\":{},",
+            "\"game_feed_age_ms\":{},\"game_feed_rate\":{},\"game_feed_rate_5s\":{},\"peer_max_age_s\":{},",
             self.game_feed_age_ms,
             num(self.game_feed_rate),
+            num(self.game_feed_rate_5s),
             self.peer_max_age_s
         ));
         out.push_str(&format!(
@@ -1158,15 +1160,15 @@ function render(d) {
   const inWorld = (d.locals||[]).length > 0;
   const gameConnected = d.beammp_state === 'game connected';
   const feedAge = Number(d.game_feed_age_ms || 0);
-  const feedRate = Number(d.game_feed_rate || 0);
+  const feedRate = Number(d.game_feed_rate_5s || d.game_feed_rate || 0);
   const peerAge = Number(d.peer_max_age_s || 0);
   let lagValue = 'idle';
   let lagDetail = 'game not in a level';
   if (gameConnected && inWorld) {
     if (feedAge > 1500) { lagValue = 'GAME STALL'; lagDetail = `no game packets for ${feedAge} ms`; }
-    else if (feedRate < 8) { lagValue = 'GAME SLOW'; lagDetail = `${feedRate.toFixed(1)} packets/s`; }
+    else if (feedRate < 8) { lagValue = 'GAME SLOW'; lagDetail = `${feedRate.toFixed(1)} packets/s (5s avg)`; }
     else if (peerAge > 3) { lagValue = 'PEER LAG'; lagDetail = `oldest peer ${peerAge}s`; }
-    else { lagValue = 'OK'; lagDetail = `feed ${feedAge} ms · ${feedRate.toFixed(1)}/s · oldest peer ${peerAge}s`; }
+    else { lagValue = 'OK'; lagDetail = `feed ${feedAge} ms · ${feedRate.toFixed(1)}/s 5s avg · oldest peer ${peerAge}s`; }
   } else if (gameConnected) {
     lagDetail = `not in a level · oldest peer ${peerAge}s`;
   }

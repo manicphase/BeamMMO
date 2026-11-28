@@ -5,7 +5,7 @@
 //! translates the game's local player/vehicle ids into P2P application messages
 //! exchanged with other agents.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
@@ -114,6 +114,9 @@ struct Agent {
     game_packets: u32,
     game_packet_window_ms: u64,
     game_feed_rate: f32,
+    game_feed_rate_5s: f32,
+    game_feed_samples: VecDeque<f32>,
+    last_render_adjust_ms: u64,
 }
 
 impl Agent {
@@ -601,6 +604,9 @@ impl Agent {
             game_packets: 0,
             game_packet_window_ms: 0,
             game_feed_rate: 0.0,
+            game_feed_rate_5s: 0.0,
+            game_feed_samples: VecDeque::new(),
+            last_render_adjust_ms: 0,
         })
     }
 
@@ -631,6 +637,7 @@ impl Agent {
             0
         };
         dashboard.game_feed_rate = self.game_feed_rate;
+        dashboard.game_feed_rate_5s = self.game_feed_rate_5s;
         dashboard.peer_max_age_s = dashboard
             .peers
             .iter()
@@ -1168,6 +1175,15 @@ impl Agent {
             let window = self.now.saturating_sub(self.game_packet_window_ms);
             if window >= 1000 {
                 self.game_feed_rate = self.game_packets as f32 * 1000.0 / window as f32;
+                self.game_feed_samples.push_back(self.game_feed_rate);
+                while self.game_feed_samples.len() > 5 {
+                    self.game_feed_samples.pop_front();
+                }
+                self.game_feed_rate_5s = if self.game_feed_samples.is_empty() {
+                    0.0
+                } else {
+                    self.game_feed_samples.iter().sum::<f32>() / self.game_feed_samples.len() as f32
+                };
                 self.game_packets = 0;
                 self.game_packet_window_ms = self.now;
             }
@@ -1924,17 +1940,27 @@ impl Agent {
         if !self.cfg.auto_render
             || self.connection.is_none()
             || self.local_spawns.is_empty()
-            || self.game_feed_rate <= 0.0
+            || self.game_feed_rate_5s <= 0.0
+            || self.now.saturating_sub(self.last_game_packet_ms) > 2_000
         {
             return;
         }
+        // Average over five one-second samples, require a wide deadband and a
+        // ten-second cooldown before changing the cap again. This prevents a
+        // car from oscillating in and out while the feed hovers near target.
+        if self.now.saturating_sub(self.last_render_adjust_ms) < 10_000 {
+            return;
+        }
         let target = self.cfg.render_target_ups as f32;
+        let avg = self.game_feed_rate_5s;
+        let low = target * 0.85;
+        let high = target * 1.15;
         let active = self.visible_car_count();
         if active == 0 {
             return;
         }
-        let feed = self.game_feed_rate;
-        if feed < target * 0.9 {
+        let mut adjusted = None;
+        if avg < low {
             let active_cap = u32::try_from(active).unwrap_or(u32::MAX);
             let next_cap = if self.max_render_cars == 0 {
                 active_cap.saturating_sub(1)
@@ -1942,23 +1968,30 @@ impl Agent {
                 self.max_render_cars.saturating_sub(1)
             }
             .max(1);
-            if self.max_render_cars != next_cap {
+            if next_cap < self.max_render_cars || self.max_render_cars == 0 {
                 self.max_render_cars = next_cap;
-                self.log(format!(
-                    "auto render: {feed:.1} updates/s below {target:.0}, cap {next_cap}"
-                ));
+                adjusted = Some(next_cap);
             }
-        } else if feed > target * 1.1 && self.max_render_cars > 0 {
+        } else if avg > high && self.max_render_cars > 0 {
             let next_cap = self.max_render_cars.saturating_add(1);
             if next_cap >= u32::try_from(active).unwrap_or(u32::MAX) {
                 self.max_render_cars = 0;
-                self.log("auto render: headroom, all active cars".to_string());
+                adjusted = Some(0);
             } else {
                 self.max_render_cars = next_cap;
-                self.log(format!(
-                    "auto render: {feed:.1} updates/s headroom, cap {next_cap}"
-                ));
+                adjusted = Some(next_cap);
             }
+        }
+        if let Some(cap) = adjusted {
+            self.last_render_adjust_ms = self.now;
+            self.log(format!(
+                "auto render: 5s avg {avg:.1} updates/s, cap {}",
+                if cap == 0 {
+                    "all".to_string()
+                } else {
+                    cap.to_string()
+                }
+            ));
         }
     }
 
