@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !define APPNAME "BeamMMO"
-!define VERSION "0.0.2"
+!define VERSION "0.0.3"
 !define PUBLISHER "manicphase"
 
 Name "${APPNAME} ${VERSION}"
@@ -18,7 +18,7 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_LANGUAGE "English"
 
-VIProductVersion "0.0.2.0"
+VIProductVersion "0.0.3.0"
 VIAddVersionKey /LANG=1033 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=1033 "CompanyName" "${PUBLISHER}"
@@ -37,7 +37,7 @@ Section "BeamMMO" SecMain
 
   CreateDirectory "$SMPROGRAMS\BeamMMO"
   CreateShortCut "$SMPROGRAMS\BeamMMO\BeamMMO.lnk" "$INSTDIR\BeamMMO.cmd" "" "$INSTDIR\beam-p2p-agent.exe" 0
-  CreateShortCut "$SMPROGRAMS\BeamMMO\BeamMP Launcher.lnk" "$INSTDIR\BeamMP-Launcher.exe"
+  CreateShortCut "$SMPROGRAMS\BeamMMO\BeamMP Launcher.lnk" "$INSTDIR\BeamMP-Launcher.exe" "--no-download"
   CreateShortCut "$SMPROGRAMS\BeamMMO\README.lnk" "$INSTDIR\README.txt"
   CreateShortCut "$SMPROGRAMS\BeamMMO\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
   CreateShortCut "$DESKTOP\BeamMMO.lnk" "$INSTDIR\BeamMMO.cmd" "" "$INSTDIR\beam-p2p-agent.exe" 0

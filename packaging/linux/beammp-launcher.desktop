@@ -2,8 +2,8 @@
 Type=Application
 Name=BeamMP Launcher
 Comment=Launch BeamNG.drive with BeamMP
-Exec=/opt/beammmo/BeamMP-Launcher
-Path=/opt/beammmo
+Exec=/opt/beammo/BeamMP-Launcher --no-download
+Path=/opt/beammo
 Icon=applications-games
 Terminal=true
 Categories=Game;Network;

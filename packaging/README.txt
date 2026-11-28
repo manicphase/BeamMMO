@@ -1,4 +1,4 @@
-BeamMMO v0.0.2
+BeamMMO v0.0.3
 ==============
 
 BeamMMO runs BeamNG.drive through a peer-to-peer BeamMP swarm. The installer
@@ -17,7 +17,8 @@ Quick start (host)
 1. Launch BeamMMO from the Start Menu (Windows) or the Beammo app (Linux).
 2. Leave the seed prompt blank and press Enter to host.
 3. The dashboard opens automatically. It shows the seed and key to share.
-4. Launch BeamMP Launcher (Start Menu / application menu).
+4. Use the dashboard's Launch BeamMP button or the BeamMP Launcher shortcut.
+   Both pass --no-download so the BeamMMO queue-fixed client is kept.
 5. In BeamMP choose Direct Connect and enter: 127.0.0.1:30814
 6. Spawn a vehicle. The dashboard's local vehicle count should be 1.
 
@@ -25,7 +26,8 @@ Quick start (join)
 ------------------
 1. Launch BeamMMO.
 2. Enter the host's seed, e.g. 203.0.113.10:41255, and press Enter.
-3. Launch BeamMP Launcher.
+3. Use the dashboard's Launch BeamMP button, or start BeamMP Launcher from the
+   installed shortcut (it passes --no-download).
 4. Direct Connect to 127.0.0.1:30814.
 5. Spawn a vehicle.
 
