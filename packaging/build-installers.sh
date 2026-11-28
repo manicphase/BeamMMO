@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="0.0.1"
+VERSION="0.0.2"
 OUT="$ROOT/dist/installers"
 GUEST="$ROOT/dist/BeamMMO-Guest"
 STAGE="$OUT/stage"

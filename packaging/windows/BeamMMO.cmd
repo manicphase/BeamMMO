@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 set "NAME=%USERNAME%"
 echo.
-echo  BeamMMO v0.0.1
+echo  BeamMMO v0.0.2
 echo  ---------------
 echo  Leave the seed blank to HOST the default Italy lobby.
 echo  Or paste a host seed (host:port) to JOIN a friend.

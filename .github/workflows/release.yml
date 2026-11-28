@@ -18,14 +18,13 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          name: BeamMMO v0.0.1
+          name: BeamMMO ${{ github.ref_name }}
           body: |
-            BeamMMO v0.0.1 — peer-to-peer BeamNG.drive via BeamMP.
+            BeamMMO ${{ github.ref_name }} — peer-to-peer BeamNG.drive via BeamMP.
 
             ## Installers
-            - **Windows:** `BeamMMO-Setup-0.0.1.exe` (per-user install, no admin)
-            - **Linux:** `beammo_0.0.1_amd64.deb` (Ubuntu 24.04 / glibc 2.39+)
-            - `SHA256SUMS-0.0.1.txt`
+            See the assets attached below: the Windows setup `.exe`, the Linux
+            `.deb` (Ubuntu 24.04 / glibc 2.39+), and the SHA-256 checksums.
 
             ## Quick start
             1. Install and launch BeamMMO. Leave the seed blank to host the
@@ -35,11 +34,12 @@ jobs:
                `127.0.0.1:30814`.
             4. Spawn a vehicle.
 
-            The dashboard opens automatically. Public sessions use the level
-            name as their key (`italy`, `gridmap_v2`, ...). The agent is
-            unsigned; Windows SmartScreen may ask for confirmation.
+            The dashboard opens automatically and includes Quick Start, the
+            level-based public session picker, private-key mode, live bandwidth
+            targets, nearest-car render capping with the 50 updates/s auto
+            controller, lag detection and the Launch BeamMP button.
           files: |
-            releases/v0.0.1/BeamMMO-Setup-0.0.1.exe
-            releases/v0.0.1/beammo_0.0.1_amd64.deb
-            releases/v0.0.1/SHA256SUMS-0.0.1.txt
+            releases/${{ github.ref_name }}/BeamMMO-Setup-*.exe
+            releases/${{ github.ref_name }}/beammo_*_amd64.deb
+            releases/${{ github.ref_name }}/SHA256SUMS-*.txt
           fail_on_unmatched_files: true

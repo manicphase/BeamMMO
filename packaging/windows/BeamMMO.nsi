@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !define APPNAME "BeamMMO"
-!define VERSION "0.0.1"
+!define VERSION "0.0.2"
 !define PUBLISHER "manicphase"
 
 Name "${APPNAME} ${VERSION}"
@@ -18,7 +18,7 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_LANGUAGE "English"
 
-VIProductVersion "0.0.1.0"
+VIProductVersion "0.0.2.0"
 VIAddVersionKey /LANG=1033 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=1033 "CompanyName" "${PUBLISHER}"
