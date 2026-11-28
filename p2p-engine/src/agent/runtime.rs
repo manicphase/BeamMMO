@@ -110,6 +110,10 @@ struct Agent {
     beammp_proc: Option<std::process::Child>,
     max_render_cars: u32,
     next_render_rebalance: u64,
+    last_game_packet_ms: u64,
+    game_packets: u32,
+    game_packet_window_ms: u64,
+    game_feed_rate: f32,
 }
 
 impl Agent {
@@ -579,6 +583,10 @@ impl Agent {
             beammp_proc: None,
             max_render_cars,
             next_render_rebalance: 0,
+            last_game_packet_ms: 0,
+            game_packets: 0,
+            game_packet_window_ms: 0,
+            game_feed_rate: 0.0,
         })
     }
 
@@ -601,6 +609,18 @@ impl Agent {
         dashboard.beammp_launcher = self.beammp_launcher.clone();
         dashboard.max_render_cars = self.max_render_cars;
         dashboard.rendered_cars = self.rendered_cars() as u32;
+        dashboard.game_feed_age_ms = if self.connection.is_some() {
+            self.now.saturating_sub(self.last_game_packet_ms)
+        } else {
+            0
+        };
+        dashboard.game_feed_rate = self.game_feed_rate;
+        dashboard.peer_max_age_s = dashboard
+            .peers
+            .iter()
+            .map(|peer| peer.last_heard_age_s)
+            .max()
+            .unwrap_or(0);
         match read_beamng_fps() {
             Some((fps, age_s)) => {
                 dashboard.fps = Some(fps);
@@ -1106,6 +1126,19 @@ impl Agent {
     // -----------------------------------------------------------------------
 
     fn handle_game_event(&mut self, event: GameEvent) {
+        if matches!(event, GameEvent::Packet(_)) {
+            self.last_game_packet_ms = self.now;
+            self.game_packets = self.game_packets.saturating_add(1);
+            if self.game_packet_window_ms == 0 {
+                self.game_packet_window_ms = self.now;
+            }
+            let window = self.now.saturating_sub(self.game_packet_window_ms);
+            if window >= 1000 {
+                self.game_feed_rate = self.game_packets as f32 * 1000.0 / window as f32;
+                self.game_packets = 0;
+                self.game_packet_window_ms = self.now;
+            }
+        }
         match event {
             GameEvent::HandshakeDone(connection) => {
                 // Ignore a late handshake from an older socket if a newer

@@ -55,8 +55,12 @@ from a central directory.
 The dashboard opens automatically in the default browser when the agent starts
 on a desktop session. Use `--no-open-dashboard` for headless hosts or VPS seeds.
 The top **Quick start** panel shows the exact Direct Connect address, the current
-seed/key and a copyable invite command. The FPS card reads the latest `fps = …`
-entry from BeamNG's current `beamng.log` and shows how old that log sample is. Its **Launch BeamMP** button starts the
+seed/key and a copyable invite command. The **Lag** card uses the live BeamMP
+game packet feed rather than BeamNG's sporadic log samples: it reports game feed
+age and packets/second, plus the oldest peer update. It shows **GAME STALL** if
+no game packet arrives for 1.5s, **GAME SLOW** below 8 packets/s, and **PEER LAG**
+when the oldest peer update is over 3s. The FPS card still shows the latest
+`fps = …` sample from `beamng.log`, with its age, but that log is not continuous. Its **Launch BeamMP** button starts the
 bundled launcher (auto-detected next to the agent, in the standard BeamMP install
 location, or via `--beammp-launcher` / `BEAMMP_LAUNCHER`). The button is disabled
 while BeamMP is already running/connected.

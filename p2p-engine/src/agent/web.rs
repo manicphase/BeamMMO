@@ -127,6 +127,9 @@ pub struct Dashboard {
     pub rendered_cars: u32,
     pub fps: Option<f32>,
     pub fps_age_s: u64,
+    pub game_feed_age_ms: u64,
+    pub game_feed_rate: f32,
+    pub peer_max_age_s: u64,
     pub public_endpoint: String,
     pub uptime_ms: u64,
     pub cache_path: String,
@@ -206,6 +209,12 @@ impl Dashboard {
             )),
             None => out.push_str("\"fps\":null,\"fps_age_s\":0,"),
         }
+        out.push_str(&format!(
+            "\"game_feed_age_ms\":{},\"game_feed_rate\":{},\"peer_max_age_s\":{},",
+            self.game_feed_age_ms,
+            num(self.game_feed_rate),
+            self.peer_max_age_s
+        ));
         out.push_str(&format!(
             "\"public_endpoint\":\"{}\",",
             escape_json(&self.public_endpoint)
@@ -1090,7 +1099,24 @@ function render(d) {
   $('mode').textContent = d.mode;
   $('uptime').textContent = 'up ' + fmtDur(d.uptime_ms);
   const st = d.stats;
+  const inWorld = (d.locals||[]).length > 0;
+  const gameConnected = d.beammp_state === 'game connected';
+  const feedAge = Number(d.game_feed_age_ms || 0);
+  const feedRate = Number(d.game_feed_rate || 0);
+  const peerAge = Number(d.peer_max_age_s || 0);
+  let lagValue = 'idle';
+  let lagDetail = 'game not in a level';
+  if (gameConnected && inWorld) {
+    if (feedAge > 1500) { lagValue = 'GAME STALL'; lagDetail = `no game packets for ${feedAge} ms`; }
+    else if (feedRate < 8) { lagValue = 'GAME SLOW'; lagDetail = `${feedRate.toFixed(1)} packets/s`; }
+    else if (peerAge > 3) { lagValue = 'PEER LAG'; lagDetail = `oldest peer ${peerAge}s`; }
+    else { lagValue = 'OK'; lagDetail = `feed ${feedAge} ms · ${feedRate.toFixed(1)}/s · oldest peer ${peerAge}s`; }
+  } else if (gameConnected) {
+    lagDetail = `not in a level · oldest peer ${peerAge}s`;
+  }
+  const lagClass = lagValue === 'OK' ? 'ok' : (lagValue === 'idle' ? 'no' : 'bad');
   $('cards').innerHTML = [
+    card('Lag', `<span class="${lagClass}">${esc(lagValue)}</span>`, lagDetail),
     card('Peers', st.peers_known, `${st.active} active · ${st.candidates} candidates`),
     card('Realtime', st.realtime, `low ${st.lowfreq} · gossip ${st.gossip}`),
     card('Relayed', st.relayed, 'via seed'),
