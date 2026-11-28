@@ -46,6 +46,7 @@ fn spawn_agent(name: &str, extra: &[&str]) -> AgentProc {
         "--no-peer-cache",
         "--no-web",
         "--no-band-adaptation",
+        "--no-auto-render",
     ];
     args.extend_from_slice(extra);
     if std::env::var("AGENT_LOG").is_ok() {

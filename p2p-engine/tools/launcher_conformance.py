@@ -104,6 +104,7 @@ def start_agent():
             "--no-web",
             "--no-port-forward",
             "--no-peer-cache",
+            "--no-auto-render",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

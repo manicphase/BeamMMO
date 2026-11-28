@@ -69,7 +69,11 @@ The **Dynamic radii & bandwidth** panel exposes live upload and download targets
 in KiB/s. They are applied without restarting; each direction's target is split
 equally across its three radii. The same panel has a **Max cars to render**
 control: 0 means all active remote cars, otherwise only the nearest that many
-remote vehicles are spawned into the local game. The selection is re-evaluated
+remote vehicles are spawned into the local game. **Auto-adjust rendered cars**
+is on by default and targets an adjustable number of game updates per second
+(default 30): below 90% of the target it removes one car, above 110% it adds one
+until all active cars are rendered. The target and toggle are also exposed via
+`POST /api/render/auto` with `{"enabled":true,"target_ups":30}`. The selection is re-evaluated
 every two seconds, and the player roster shows how many cars each peer has
 rendered. Lowering the cap removes the farthest cars; raising it injects waiting
 cars. The API endpoints are `POST /api/session`

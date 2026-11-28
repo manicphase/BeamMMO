@@ -609,6 +609,8 @@ impl Agent {
         dashboard.beammp_launcher = self.beammp_launcher.clone();
         dashboard.max_render_cars = self.max_render_cars;
         dashboard.rendered_cars = self.rendered_cars() as u32;
+        dashboard.auto_render = self.cfg.auto_render;
+        dashboard.render_target_ups = self.cfg.render_target_ups;
         dashboard.game_feed_age_ms = if self.connection.is_some() {
             self.now.saturating_sub(self.last_game_packet_ms)
         } else {
@@ -771,6 +773,7 @@ impl Agent {
             self.poll_beammp();
             if self.now >= self.next_render_rebalance {
                 self.next_render_rebalance = self.now + 2_000;
+                self.auto_adjust_render();
                 self.enforce_render_cap();
             }
             if let Some((key, map)) = self.pending_restart.take() {
@@ -922,13 +925,28 @@ impl Agent {
                     self.launch_beammp();
                 }
                 web::DashboardAction::SetMaxRenderCars(max_cars) => {
+                    self.cfg.auto_render = false;
                     self.max_render_cars = max_cars;
                     self.enforce_render_cap();
                     self.log(if max_cars == 0 {
-                        "rendering all remote cars".to_string()
+                        "manual render cap: all remote cars".to_string()
                     } else {
-                        format!("max remote cars to render: {max_cars}")
+                        format!("manual render cap: {max_cars} car(s)")
                     });
+                }
+                web::DashboardAction::SetRenderAuto {
+                    enabled,
+                    target_ups,
+                } => {
+                    self.cfg.auto_render = enabled;
+                    self.cfg.render_target_ups = target_ups.max(1);
+                    self.log(if enabled {
+                        format!("auto render enabled: target {target_ups} updates/s")
+                    } else {
+                        "auto render disabled".to_string()
+                    });
+                    self.auto_adjust_render();
+                    self.enforce_render_cap();
                 }
             }
         }
@@ -1876,6 +1894,57 @@ impl Agent {
             .flat_map(|player| player.vehicles.values())
             .filter(|vehicle| vehicle.injected)
             .count()
+    }
+
+    fn visible_car_count(&self) -> usize {
+        self.remotes
+            .values()
+            .filter(|player| player.visible)
+            .flat_map(|player| player.vehicles.values())
+            .filter(|vehicle| vehicle.car.is_some())
+            .count()
+    }
+
+    fn auto_adjust_render(&mut self) {
+        if !self.cfg.auto_render
+            || self.connection.is_none()
+            || self.local_spawns.is_empty()
+            || self.game_feed_rate <= 0.0
+        {
+            return;
+        }
+        let target = self.cfg.render_target_ups as f32;
+        let active = self.visible_car_count();
+        if active == 0 {
+            return;
+        }
+        let feed = self.game_feed_rate;
+        if feed < target * 0.9 {
+            let active_cap = u32::try_from(active).unwrap_or(u32::MAX);
+            let next_cap = if self.max_render_cars == 0 {
+                active_cap.saturating_sub(1)
+            } else {
+                self.max_render_cars.saturating_sub(1)
+            }
+            .max(1);
+            if self.max_render_cars != next_cap {
+                self.max_render_cars = next_cap;
+                self.log(format!(
+                    "auto render: {feed:.1} updates/s below {target:.0}, cap {next_cap}"
+                ));
+            }
+        } else if feed > target * 1.1 && self.max_render_cars > 0 {
+            let next_cap = self.max_render_cars.saturating_add(1);
+            if next_cap >= u32::try_from(active).unwrap_or(u32::MAX) {
+                self.max_render_cars = 0;
+                self.log("auto render: headroom, all active cars".to_string());
+            } else {
+                self.max_render_cars = next_cap;
+                self.log(format!(
+                    "auto render: {feed:.1} updates/s headroom, cap {next_cap}"
+                ));
+            }
+        }
     }
 
     fn enforce_render_cap(&mut self) {

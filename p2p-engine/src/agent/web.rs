@@ -29,6 +29,7 @@ pub enum DashboardAction {
     SwitchSession { key: String, map: String },
     LaunchBeamMp,
     SetMaxRenderCars(u32),
+    SetRenderAuto { enabled: bool, target_ups: u32 },
 }
 
 pub type Actions = Arc<Mutex<VecDeque<DashboardAction>>>;
@@ -125,6 +126,8 @@ pub struct Dashboard {
     pub beammp_state: String,
     pub max_render_cars: u32,
     pub rendered_cars: u32,
+    pub auto_render: bool,
+    pub render_target_ups: u32,
     pub fps: Option<f32>,
     pub fps_age_s: u64,
     pub game_feed_age_ms: u64,
@@ -198,8 +201,8 @@ impl Dashboard {
             escape_json(&self.beammp_state)
         ));
         out.push_str(&format!(
-            "\"max_render_cars\":{},\"rendered_cars\":{},",
-            self.max_render_cars, self.rendered_cars
+            "\"max_render_cars\":{},\"rendered_cars\":{},\"auto_render\":{},\"render_target_ups\":{},",
+            self.max_render_cars, self.rendered_cars, self.auto_render, self.render_target_ups
         ));
         match self.fps {
             Some(fps) => out.push_str(&format!(
@@ -634,6 +637,36 @@ fn handle_client(
                 head_only,
             )
         }
+        ("POST", "/api/render/auto") => {
+            let enabled = std::str::from_utf8(&body)
+                .map(|text| text.replace(' ', "").contains("\"enabled\":true"))
+                .unwrap_or(false);
+            let target = json_u64(&body, "target_ups")
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|value| (1..=240).contains(value));
+            let Some(target) = target else {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"expected target_ups between 1 and 240"}"#,
+                    head_only,
+                );
+            };
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::SetRenderAuto {
+                    enabled,
+                    target_ups: target,
+                });
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
         ("POST", "/api/render") => {
             let Some(max_cars) = json_u64(&body, "max_cars")
                 .and_then(|value| u32::try_from(value).ok())
@@ -934,6 +967,12 @@ a{color:var(--blue)}
       <span id="bwMsg" class="sub"></span>
     </div>
     <div class="row bwrow">
+      <label><input id="autoRender" type="checkbox" checked onchange="applyRenderAuto()"> Auto-adjust rendered cars</label>
+      <span class="k">Target updates/s</span><input id="renderTarget" type="number" min="1" max="240" step="1" style="width:80px">
+      <button onclick="applyRenderAuto()">Apply</button>
+      <span id="autoRenderMsg" class="sub"></span>
+    </div>
+    <div class="row bwrow">
       <span class="k">Max cars to render</span><input id="maxCars" type="number" min="0" max="512" step="1" style="width:90px"> <span class="muted">(0 = all)</span>
       <button onclick="applyMaxCars()">Apply</button>
       <span id="maxCarsMsg" class="sub"></span>
@@ -1061,7 +1100,24 @@ function renderBandwidth(d) {
   if (document.activeElement !== up) up.value = Math.max(1, Math.round(Number(d.upload_bps || 0) / 1024));
   if (document.activeElement !== down) down.value = Math.max(1, Math.round(Number(d.download_bps || 0) / 1024));
   if (document.activeElement !== cars) cars.value = Number(d.max_render_cars || 0);
+  $('autoRender').checked = !!d.auto_render;
+  $('renderTarget').value = Number(d.render_target_ups || 30);
+  cars.disabled = !!d.auto_render;
   $('renderedCars').textContent = `rendered: ${Number(d.rendered_cars || 0)} car(s)`;
+}
+
+async function applyRenderAuto() {
+  const enabled = $('autoRender').checked;
+  const target = Math.max(1, Math.min(240, Math.round(Number($('renderTarget').value) || 30)));
+  $('autoRenderMsg').textContent = 'Applying…';
+  try {
+    const response = await fetch('/api/render/auto', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled, target_ups: target})});
+    if (!response.ok) throw new Error(await response.text());
+    $('autoRenderMsg').textContent = enabled ? `Auto target ${target} updates/s.` : 'Auto adjustment off.';
+    setTimeout(refresh, 400);
+  } catch (error) {
+    $('autoRenderMsg').textContent = 'Could not apply: ' + error.message;
+  }
 }
 
 async function applyMaxCars() {

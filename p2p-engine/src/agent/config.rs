@@ -77,6 +77,10 @@ pub struct AgentConfig {
     pub beammp_launcher: Option<String>,
     /// Maximum remote vehicles spawned into the local game; 0 = all.
     pub max_render_cars: u32,
+    /// Automatically adjust max_render_cars to hold the target update rate.
+    pub auto_render: bool,
+    /// Target local game-feed updates per second for auto render.
+    pub render_target_ups: u32,
 }
 
 impl Default for AgentConfig {
@@ -127,6 +131,8 @@ impl Default for AgentConfig {
             open_dashboard: true,
             beammp_launcher: None,
             max_render_cars: 0,
+            auto_render: true,
+            render_target_ups: 30,
         }
     }
 }
@@ -238,6 +244,13 @@ impl AgentConfig {
                     cfg.max_render_cars = value("--max-render-cars")?
                         .parse()
                         .map_err(|_| "--max-render-cars must be a number".to_string())?
+                }
+                "--auto-render" => cfg.auto_render = true,
+                "--no-auto-render" => cfg.auto_render = false,
+                "--render-target-ups" => {
+                    cfg.render_target_ups = value("--render-target-ups")?
+                        .parse()
+                        .map_err(|_| "--render-target-ups must be updates/second".to_string())?
                 }
                 "--no-peer-cache" => cfg.peer_cache = false,
                 "--peer-cache" => {
@@ -398,6 +411,9 @@ OPTIONS:
   --open-dashboard            Open the dashboard on startup (default).
   --beammp-launcher <PATH>    BeamMP Launcher path for the dashboard button.
   --max-render-cars <N>       Max remote cars rendered locally (0 = all).
+  --auto-render               Auto-adjust rendered cars from game updates/s (default).
+  --no-auto-render            Disable the automatic render adjustment.
+  --render-target-ups <N>     Auto-render target game updates/s (default 30).
   --max-peers <N>             Max active peers (default 24).
   --max-players <N>           Max players shown to the game (default 32).
   --upload-bps <BYTES/SEC>    Upload target, split 1/3 per radius (default 262144).

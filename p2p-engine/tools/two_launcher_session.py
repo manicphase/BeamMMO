@@ -200,6 +200,7 @@ def main() -> int:
             "--no-web",
             "--no-port-forward",
             "--no-peer-cache",
+            "--no-auto-render",
         ]
     )
     agent_b, game_b_port, _ = start_agent(
@@ -219,6 +220,7 @@ def main() -> int:
             "--no-web",
             "--no-port-forward",
             "--no-peer-cache",
+            "--no-auto-render",
         ]
     )
     la, dir_a = start_launcher(PORT_A)
