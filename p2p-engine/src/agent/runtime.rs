@@ -601,6 +601,16 @@ impl Agent {
         dashboard.beammp_launcher = self.beammp_launcher.clone();
         dashboard.max_render_cars = self.max_render_cars;
         dashboard.rendered_cars = self.rendered_cars() as u32;
+        match read_beamng_fps() {
+            Some((fps, age_s)) => {
+                dashboard.fps = Some(fps);
+                dashboard.fps_age_s = age_s;
+            }
+            None => {
+                dashboard.fps = None;
+                dashboard.fps_age_s = 0;
+            }
+        }
         dashboard.beammp_state = if self.connection.is_some() {
             "game connected".to_string()
         } else {
@@ -2411,4 +2421,69 @@ fn find_beammp_launcher(configured: Option<&str>) -> String {
         .find(|path| path.is_file())
         .map(|path| path.display().to_string())
         .unwrap_or_default()
+}
+
+/// Read the latest `fps = ...` line from BeamNG's current log. This is the same
+/// value shown by BeamNG's performance overlay and is written to the log when
+/// the game updates its performance stats.
+fn read_beamng_fps() -> Option<(f32, u64)> {
+    use std::io::{Seek, SeekFrom};
+    let path = beamng_log_path()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    let age_s = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let len = metadata.len();
+    let mut file = std::fs::File::open(&path).ok()?;
+    file.seek(SeekFrom::Start(len.saturating_sub(64 * 1024)))
+        .ok()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    let mut latest = None;
+    for line in text.lines() {
+        let Some(index) = line.rfind("fps =") else {
+            continue;
+        };
+        let raw = line[index + 5..].trim();
+        let token = raw
+            .trim_start_matches('=')
+            .trim()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        if let Ok(value) = token.parse::<f32>() {
+            if value.is_finite() && value > 0.0 {
+                latest = Some(value);
+            }
+        }
+    }
+    latest.map(|fps| (fps, age_s))
+}
+
+fn beamng_log_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var_os("HOME")?;
+        let path = std::path::PathBuf::from(home)
+            .join(".local/share/BeamNG/BeamNG.drive/current/beamng.log");
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        let path = std::path::PathBuf::from(local)
+            .join("BeamNG")
+            .join("BeamNG.drive")
+            .join("current")
+            .join("beamng.log");
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
 }

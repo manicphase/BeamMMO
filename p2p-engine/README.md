@@ -55,7 +55,8 @@ from a central directory.
 The dashboard opens automatically in the default browser when the agent starts
 on a desktop session. Use `--no-open-dashboard` for headless hosts or VPS seeds.
 The top **Quick start** panel shows the exact Direct Connect address, the current
-seed/key and a copyable invite command. Its **Launch BeamMP** button starts the
+seed/key and a copyable invite command. The FPS card reads the latest `fps = …`
+entry from BeamNG's current `beamng.log` and shows how old that log sample is. Its **Launch BeamMP** button starts the
 bundled launcher (auto-detected next to the agent, in the standard BeamMP install
 location, or via `--beammp-launcher` / `BEAMMP_LAUNCHER`). The button is disabled
 while BeamMP is already running/connected.

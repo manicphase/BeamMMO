@@ -125,6 +125,8 @@ pub struct Dashboard {
     pub beammp_state: String,
     pub max_render_cars: u32,
     pub rendered_cars: u32,
+    pub fps: Option<f32>,
+    pub fps_age_s: u64,
     pub public_endpoint: String,
     pub uptime_ms: u64,
     pub cache_path: String,
@@ -196,6 +198,14 @@ impl Dashboard {
             "\"max_render_cars\":{},\"rendered_cars\":{},",
             self.max_render_cars, self.rendered_cars
         ));
+        match self.fps {
+            Some(fps) => out.push_str(&format!(
+                "\"fps\":{},\"fps_age_s\":{},",
+                num(fps),
+                self.fps_age_s
+            )),
+            None => out.push_str("\"fps\":null,\"fps_age_s\":0,"),
+        }
         out.push_str(&format!(
             "\"public_endpoint\":\"{}\",",
             escape_json(&self.public_endpoint)
@@ -1085,6 +1095,7 @@ function render(d) {
     card('Realtime', st.realtime, `low ${st.lowfreq} · gossip ${st.gossip}`),
     card('Relayed', st.relayed, 'via seed'),
     card('UDP fast paths', st.fast_paths, `<span class="blue">${st.fast_messages_sent}</span> datagrams`),
+    card('FPS', d.fps ? Number(d.fps).toFixed(1) : '—', d.fps ? (Number(d.fps_age_s)>0 ? `last log ${d.fps_age_s}s ago` : 'live') : 'not detected'),
     card('Upload target', fmtBytes(d.upload_bps)+'/s', 'one third per radius'),
     card('Download target', fmtBytes(d.download_bps)+'/s', 'one third per radius'),
     card('Uplink', fmtPct(st.last_utilisation), `${fmtBytes(st.bytes_sent)} sent`),
