@@ -47,6 +47,8 @@ fn spawn_agent(name: &str, extra: &[&str]) -> AgentProc {
         "--no-web",
         "--no-band-adaptation",
         "--no-auto-render",
+        "--max-render-cars",
+        "0",
     ];
     args.extend_from_slice(extra);
     if std::env::var("AGENT_LOG").is_ok() {

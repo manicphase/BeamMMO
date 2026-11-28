@@ -968,7 +968,7 @@ a{color:var(--blue)}
     </div>
     <div class="row bwrow">
       <label><input id="autoRender" type="checkbox" checked onchange="applyRenderAuto()"> Auto-adjust rendered cars</label>
-      <span class="k">Target updates/s</span><input id="renderTarget" type="number" min="1" max="240" step="1" style="width:80px">
+      <span class="k">Target updates/s</span><input id="renderTarget" type="number" min="1" max="240" step="1" style="width:80px" value="50">
       <button onclick="applyRenderAuto()">Apply</button>
       <span id="autoRenderMsg" class="sub"></span>
     </div>
@@ -1101,14 +1101,14 @@ function renderBandwidth(d) {
   if (document.activeElement !== down) down.value = Math.max(1, Math.round(Number(d.download_bps || 0) / 1024));
   if (document.activeElement !== cars) cars.value = Number(d.max_render_cars || 0);
   $('autoRender').checked = !!d.auto_render;
-  $('renderTarget').value = Number(d.render_target_ups || 30);
+  $('renderTarget').value = Number(d.render_target_ups || 50);
   cars.disabled = !!d.auto_render;
   $('renderedCars').textContent = `rendered: ${Number(d.rendered_cars || 0)} car(s)`;
 }
 
 async function applyRenderAuto() {
   const enabled = $('autoRender').checked;
-  const target = Math.max(1, Math.min(240, Math.round(Number($('renderTarget').value) || 30)));
+  const target = Math.max(1, Math.min(240, Math.round(Number($('renderTarget').value) || 50)));
   $('autoRenderMsg').textContent = 'Applying…';
   try {
     const response = await fetch('/api/render/auto', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled, target_ups: target})});

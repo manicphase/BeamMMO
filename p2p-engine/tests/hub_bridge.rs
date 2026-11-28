@@ -137,6 +137,8 @@ fn public_hub_registers_private_proxy_and_can_revoke_it() {
             "--no-peer-cache",
             "--no-band-adaptation",
             "--no-auto-render",
+            "--max-render-cars",
+            "0",
             "--seed",
             &seed,
         ]);

@@ -201,6 +201,8 @@ def main() -> int:
             "--no-port-forward",
             "--no-peer-cache",
             "--no-auto-render",
+            "--max-render-cars",
+            "0",
         ]
     )
     agent_b, game_b_port, _ = start_agent(
@@ -221,6 +223,8 @@ def main() -> int:
             "--no-port-forward",
             "--no-peer-cache",
             "--no-auto-render",
+            "--max-render-cars",
+            "0",
         ]
     )
     la, dir_a = start_launcher(PORT_A)

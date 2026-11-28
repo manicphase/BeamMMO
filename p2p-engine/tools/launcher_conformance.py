@@ -105,6 +105,8 @@ def start_agent():
             "--no-port-forward",
             "--no-peer-cache",
             "--no-auto-render",
+            "--max-render-cars",
+            "0",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
