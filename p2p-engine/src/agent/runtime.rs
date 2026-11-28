@@ -1955,13 +1955,11 @@ impl Agent {
         let avg = self.game_feed_rate_5s;
         let low = target * 0.85;
         let high = target * 1.15;
-        let active = self.visible_car_count();
-        if active == 0 {
-            return;
-        }
+        let active_cap = u32::try_from(self.visible_car_count())
+            .unwrap_or(u32::MAX)
+            .max(1);
         let mut adjusted = None;
         if avg < low {
-            let active_cap = u32::try_from(active).unwrap_or(u32::MAX);
             let next_cap = if self.max_render_cars == 0 {
                 active_cap.saturating_sub(1)
             } else {
@@ -1974,9 +1972,11 @@ impl Agent {
             }
         } else if avg > high && self.max_render_cars > 0 {
             let next_cap = self.max_render_cars.saturating_add(1);
-            if next_cap >= u32::try_from(active).unwrap_or(u32::MAX) {
-                self.max_render_cars = 0;
-                adjusted = Some(0);
+            if next_cap >= active_cap {
+                // Use the real active count rather than 0 ("all"); 0 made the
+                // cap look as if rendering had dropped below one car.
+                self.max_render_cars = active_cap;
+                adjusted = Some(active_cap);
             } else {
                 self.max_render_cars = next_cap;
                 adjusted = Some(next_cap);
