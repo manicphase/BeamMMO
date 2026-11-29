@@ -1,4 +1,4 @@
-BeamMMO v0.0.3
+BeamMMO v0.0.4
 ==============
 
 BeamMMO runs BeamNG.drive through a peer-to-peer BeamMP swarm. The installer
