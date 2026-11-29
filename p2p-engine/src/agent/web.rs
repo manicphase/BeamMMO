@@ -990,8 +990,8 @@ a{color:var(--blue)}
   <section class="panel" id="networkPanel">
     <h2>Network ports</h2>
     <div class="row bwrow">
-      <span class="k">P2P TCP port</span><input id="p2pPort" type="number" min="1" max="65535" step="1" style="width:100px">
-      <span class="k">P2P UDP port</span><input id="p2pUdpPort" type="number" min="1" max="65535" step="1" style="width:100px">
+      <span class="k">P2P TCP port</span><input id="p2pPort" type="number" min="1" max="65535" step="1" style="width:100px" oninput="portsDirty=true">
+      <span class="k">P2P UDP port</span><input id="p2pUdpPort" type="number" min="1" max="65535" step="1" style="width:100px" oninput="portsDirty=true">
       <button onclick="applyPorts()">Save &amp; restart</button>
       <span id="portsMsg" class="sub"></span>
     </div>
@@ -1023,19 +1023,19 @@ a{color:var(--blue)}
   </section>
   <section class="panel"><h2>Dynamic radii &amp; bandwidth</h2>
     <div class="row bwrow">
-      <span class="k">Upload target</span><input id="upBps" type="number" min="1" step="16" style="width:110px"> KiB/s
-      <span class="k">Download target</span><input id="downBps" type="number" min="1" step="16" style="width:110px"> KiB/s
+      <span class="k">Upload target</span><input id="upBps" type="number" min="1" step="16" style="width:110px" oninput="bwDirty=true"> KiB/s
+      <span class="k">Download target</span><input id="downBps" type="number" min="1" step="16" style="width:110px" oninput="bwDirty=true"> KiB/s
       <button onclick="applyBandwidth()">Apply targets</button>
       <span id="bwMsg" class="sub"></span>
     </div>
     <div class="row bwrow">
       <label><input id="autoRender" type="checkbox" checked onchange="applyRenderAuto()"> Auto-adjust rendered cars</label>
-      <span class="k">Target updates/s</span><input id="renderTarget" type="number" min="1" max="240" step="1" style="width:80px" value="50">
+      <span class="k">Target updates/s</span><input id="renderTarget" type="number" min="1" max="240" step="1" style="width:80px" value="50" oninput="renderDirty=true">
       <button onclick="applyRenderAuto()">Apply</button>
       <span id="autoRenderMsg" class="sub"></span>
     </div>
     <div class="row bwrow">
-      <span class="k">Max cars to render</span><input id="maxCars" type="number" min="0" max="512" step="1" style="width:90px"> <span class="muted">(0 = all)</span>
+      <span class="k">Max cars to render</span><input id="maxCars" type="number" min="0" max="512" step="1" style="width:90px" oninput="renderDirty=true"> <span class="muted">(0 = all)</span>
       <button onclick="applyMaxCars()">Apply</button>
       <span id="maxCarsMsg" class="sub"></span>
       <span id="renderedCars" class="sub"></span>
@@ -1068,6 +1068,9 @@ const LEVELS = [
   ['smallgrid','Small Grid'], ['template','Template']
 ];
 let sessionInitialized = false;
+let portsDirty = false;
+let bwDirty = false;
+let renderDirty = false;
 
 function levelIdFromMap(map) {
   const match = String(map || '').match(/^\/levels\/([^/]+)\//);
@@ -1159,11 +1162,11 @@ async function applySession() {
 
 function renderBandwidth(d) {
   const up = $('upBps'), down = $('downBps'), cars = $('maxCars');
-  if (document.activeElement !== up) up.value = Math.max(1, Math.round(Number(d.upload_bps || 0) / 1024));
-  if (document.activeElement !== down) down.value = Math.max(1, Math.round(Number(d.download_bps || 0) / 1024));
-  if (document.activeElement !== cars) cars.value = Number(d.max_render_cars || 0);
+  if (!bwDirty && document.activeElement !== up) up.value = Math.max(1, Math.round(Number(d.upload_bps || 0) / 1024));
+  if (!bwDirty && document.activeElement !== down) down.value = Math.max(1, Math.round(Number(d.download_bps || 0) / 1024));
+  if (!renderDirty && document.activeElement !== cars) cars.value = Number(d.max_render_cars || 0);
   $('autoRender').checked = !!d.auto_render;
-  $('renderTarget').value = Number(d.render_target_ups || 50);
+  if (!renderDirty && document.activeElement !== $('renderTarget')) $('renderTarget').value = Number(d.render_target_ups || 50);
   cars.disabled = !!d.auto_render;
   $('renderedCars').textContent = `rendered: ${Number(d.rendered_cars || 0)} car(s)`;
 }
@@ -1175,6 +1178,7 @@ async function applyRenderAuto() {
   try {
     const response = await fetch('/api/render/auto', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled, target_ups: target})});
     if (!response.ok) throw new Error(await response.text());
+    renderDirty = false;
     $('autoRenderMsg').textContent = enabled ? `Auto target ${target} updates/s.` : 'Auto adjustment off.';
     setTimeout(refresh, 400);
   } catch (error) {
@@ -1188,6 +1192,7 @@ async function applyMaxCars() {
   try {
     const response = await fetch('/api/render', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({max_cars: cars})});
     if (!response.ok) throw new Error(await response.text());
+    renderDirty = false;
     $('maxCarsMsg').textContent = cars === 0 ? 'Rendering all cars.' : `Rendering at most ${cars} car(s).`;
     setTimeout(refresh, 400);
   } catch (error) {
@@ -1203,6 +1208,7 @@ async function applyBandwidth() {
   try {
     const response = await fetch('/api/bandwidth', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({upload_bps: up, download_bps: down})});
     if (!response.ok) throw new Error(await response.text());
+    bwDirty = false;
     $('bwMsg').textContent = 'Targets applied.';
     setTimeout(refresh, 400);
   } catch (error) {
@@ -1212,8 +1218,8 @@ async function applyBandwidth() {
 
 function renderPorts(d) {
   const tcp = $('p2pPort'), udp = $('p2pUdpPort');
-  if (document.activeElement !== tcp) tcp.value = Number(d.p2p_port || 0);
-  if (document.activeElement !== udp) udp.value = Number(d.p2p_udp_port || 0);
+  if (!portsDirty && document.activeElement !== tcp) tcp.value = Number(d.p2p_port || 0);
+  if (!portsDirty && document.activeElement !== udp) udp.value = Number(d.p2p_udp_port || 0);
   $('configPath').textContent = d.config_path || 'config file';
 }
 
@@ -1228,6 +1234,7 @@ async function applyPorts() {
   try {
     const response = await fetch('/api/network', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({tcp_port: tcp, udp_port: udp})});
     if (!response.ok) throw new Error(await response.text());
+    portsDirty = false;
     $('portsMsg').textContent = 'Saved. Agent restarting; reconnecting peers…';
     setTimeout(() => location.reload(), 4000);
   } catch (error) {
