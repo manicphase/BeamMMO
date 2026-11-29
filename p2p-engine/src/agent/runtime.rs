@@ -1927,12 +1927,40 @@ impl Agent {
             .count()
     }
 
+    fn remote_vehicle_distance(
+        &self,
+        vehicle: &RemoteVehicle,
+        local_position: crate::math::Vec3,
+    ) -> Option<f32> {
+        let position = vehicle
+            .position
+            .as_deref()
+            .or(vehicle.car.as_deref())
+            .and_then(beam::extract_pos)
+            .filter(|pos| pos.iter().all(|value| value.is_finite()))?;
+        Some(local_position.distance(crate::math::Vec3::new(
+            position[0],
+            position[1],
+            position[2],
+        )))
+    }
+
     fn visible_car_count(&self) -> usize {
+        if self.local_positions.is_empty() {
+            return 0;
+        }
+        let local_position = self.node.position();
+        let gossip = self.node.download_radii().gossip;
         self.remotes
             .values()
             .filter(|player| player.visible)
             .flat_map(|player| player.vehicles.values())
             .filter(|vehicle| vehicle.car.is_some())
+            .filter(|vehicle| {
+                self.remote_vehicle_distance(vehicle, local_position)
+                    .map(|distance| distance <= gossip)
+                    .unwrap_or(false)
+            })
             .count()
     }
 
@@ -2016,6 +2044,7 @@ impl Agent {
         {
             return;
         }
+        let gossip = self.node.download_radii().gossip;
         let mut candidates: Vec<(f32, PeerId, u16, u8)> = Vec::new();
         for (owner, player) in &self.remotes {
             if !player.visible {
@@ -2025,23 +2054,15 @@ impl Agent {
                 if vehicle.car.is_none() {
                     continue;
                 }
-                // Rank by this car's own last position. A player can own many
-                // cars spread across the map; using the peer distance would
-                // treat every one of them as if it were at the player's
-                // single network position.
-                let distance = vehicle
-                    .position
-                    .as_deref()
-                    .or(vehicle.car.as_deref())
-                    .and_then(beam::extract_pos)
-                    .filter(|pos| pos.iter().all(|value| value.is_finite()))
-                    .map(|pos| {
-                        local_position.distance(crate::math::Vec3::new(pos[0], pos[1], pos[2]))
-                    })
-                    // Missing/non-finite data must never be treated as [0,0,0]
-                    // or as the peer's position. Rank it last so it cannot
-                    // enter the nearest set until a real position arrives.
-                    .unwrap_or(f32::MAX);
+                // Apply the dynamic radius per vehicle. A player can own many
+                // cars spread across the map; the peer radius alone would treat
+                // all of them as if they were at the player's single position.
+                let distance = match self.remote_vehicle_distance(vehicle, local_position) {
+                    Some(distance) if distance <= gossip => distance,
+                    // Missing, non-finite or out-of-radius data is never
+                    // registered at [0,0,0] or at the peer's position.
+                    _ => continue,
+                };
                 candidates.push((distance, *owner, *vid, player.pid));
             }
         }
