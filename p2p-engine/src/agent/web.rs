@@ -312,11 +312,12 @@ impl Dashboard {
                     out.push(',');
                 }
                 out.push_str(&format!(
-                    "{{\"tier\":\"{}\",\"radius\":{},\"used_bps\":{},\"budget_bps\":{}}}",
+                    "{{\"tier\":\"{}\",\"radius\":{},\"used_bps\":{},\"budget_bps\":{},\"tracked\":{}}}",
                     escape_json(band.tier.as_str()),
                     num(band.radius),
                     num(band.used_bps),
-                    num(band.budget_bps)
+                    num(band.budget_bps),
+                    band.tracked
                 ));
             }
             out.push(']');
@@ -1197,9 +1198,10 @@ function render(d) {
   ].map(([k,v]) => `<div><span style="color:var(--dim)">${esc(k)}:</span> ${esc(v)}</div>`).join('');
 
   const bandTable = (label, bands, radii) => `<div class="bandtitle"><span>${label}</span><b>${Math.round(radii.realtime)} / ${Math.round(radii.lowfreq)} / ${Math.round(radii.gossip)} m</b></div>
-    <table style="min-width:520px"><tr><th>Radius</th><th>Limit</th><th>Used</th><th>Utilisation</th></tr>` +
+    <table style="min-width:600px"><tr><th>Radius</th><th>Tracked players</th><th>Limit</th><th>Used</th><th>Utilisation</th></tr>` +
     (bands||[]).map(b => { const pct = b.budget_bps>0 ? Math.min(100, (b.used_bps/b.budget_bps)*100) : 0; return `<tr>
       <td><span class="tag">${esc(b.tier)}</span> ${Number(b.radius).toFixed(0)} m</td>
+      <td>${Number(b.tracked || 0)}</td>
       <td>${(Number(b.budget_bps)/1024).toFixed(1)} KiB/s</td>
       <td>${(Number(b.used_bps)/1024).toFixed(1)} KiB/s</td>
       <td><div class="bar"><i class="${b.used_bps>b.budget_bps?'over':''}" style="width:${pct}%"></i></div></td>

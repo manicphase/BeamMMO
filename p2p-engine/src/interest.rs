@@ -240,6 +240,8 @@ pub struct BandInfo {
     pub radius: f32,
     pub used_bps: f32,
     pub budget_bps: f32,
+    /// Connected peers currently inside this geometric band.
+    pub tracked: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -311,6 +313,7 @@ pub struct DynamicRadii {
     config: BandConfig,
     meters: [RateMeter; BAND_COUNT],
     used_bps: [f32; BAND_COUNT],
+    tracked: [u32; BAND_COUNT],
     last_adjust_ms: u64,
 }
 
@@ -325,6 +328,7 @@ impl DynamicRadii {
             config,
             meters: [RateMeter::default(); BAND_COUNT],
             used_bps: [0.0; BAND_COUNT],
+            tracked: [0; BAND_COUNT],
             last_adjust_ms: 0,
         }
     }
@@ -355,6 +359,7 @@ impl DynamicRadii {
             radius: self.radii.band(index),
             used_bps: self.used_bps[index],
             budget_bps: self.budget_per_band,
+            tracked: self.tracked[index],
         })
     }
 
@@ -380,19 +385,21 @@ impl DynamicRadii {
         for index in 0..BAND_COUNT {
             self.used_bps[index] = self.meters[index].poll(now);
         }
-        if !self.config.enabled {
-            return Vec::new();
-        }
 
-        // How many connected peers currently sit in each geometric band. Used
-        // to estimate a per-peer rate so growth cannot pull in more traffic
-        // than the band's share (which would immediately trigger a shrink and
-        // oscillate).
+        // How many connected peers currently sit in each geometric band. This
+        // is both displayed in the dashboard and used to estimate a per-peer
+        // rate so growth cannot pull in more traffic than the band's share.
         let mut counts = [0usize; BAND_COUNT];
         for distance in connected {
             if let Some(index) = self.radii.tier_for(*distance).band_index() {
                 counts[index] += 1;
             }
+        }
+        for (index, count) in counts.iter().enumerate() {
+            self.tracked[index] = u32::try_from(*count).unwrap_or(u32::MAX);
+        }
+        if !self.config.enabled {
+            return Vec::new();
         }
 
         let mut adjustments = Vec::new();
