@@ -36,6 +36,20 @@ The default public lobby is Italy, key "italy". Use the dashboard's
 level's own name as their key. Tick "Use a different key for a private
 session" for a custom, private-by-key session.
 
+Network ports and saved config
+-----------------------------
+The dashboard's Network ports panel edits the P2P TCP and UDP ports. Press
+"Save & restart": the agent writes the config and restarts so the new ports
+take effect. TCP and UDP must differ.
+
+The config is stored at:
+- Linux:   ~/.config/beammo/config.json
+- Windows: %APPDATA%\BeamMMO\config.json
+
+It also remembers the session key/map, bandwidth targets and render settings.
+Set BEAM_CONFIG_PATH to use a different file. Command-line flags still override
+the saved values.
+
 Ports / firewall
 ----------------
 Guests do not need any port forwarding. They connect out to the host.

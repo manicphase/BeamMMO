@@ -44,6 +44,7 @@ fn spawn_agent(name: &str, extra: &[&str]) -> AgentProc {
         "/levels/gridmap_v2/info.json",
         "--no-port-forward",
         "--no-peer-cache",
+        "--no-config",
         "--no-web",
         "--no-band-adaptation",
         "--no-auto-render",

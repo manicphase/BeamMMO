@@ -27,6 +27,7 @@ pub enum DashboardAction {
     OpenInternet,
     SetBandwidth { upload_bps: u32, download_bps: u32 },
     SwitchSession { key: String, map: String },
+    SetNetworkPorts { p2p_port: u16, p2p_udp_port: u16 },
     LaunchBeamMp,
     SetMaxRenderCars(u32),
     SetRenderAuto { enabled: bool, target_ups: u32 },
@@ -119,6 +120,9 @@ pub struct Dashboard {
     pub session: String,
     pub map: String,
     pub game_port: u16,
+    pub p2p_port: u16,
+    pub p2p_udp_port: u16,
+    pub config_path: String,
     pub p2p_endpoint: String,
     pub p2p_udp_endpoint: String,
     pub web_url: String,
@@ -187,6 +191,12 @@ impl Dashboard {
         out.push_str(&format!("\"session\":\"{}\",", escape_json(&self.session)));
         out.push_str(&format!("\"map\":\"{}\",", escape_json(&self.map)));
         out.push_str(&format!("\"game_port\":{},", self.game_port));
+        out.push_str(&format!(
+            "\"p2p_port\":{},\"p2p_udp_port\":{},\"config_path\":\"{}\",",
+            self.p2p_port,
+            self.p2p_udp_port,
+            escape_json(&self.config_path)
+        ));
         out.push_str(&format!(
             "\"p2p_endpoint\":\"{}\",",
             escape_json(&self.p2p_endpoint)
@@ -640,6 +650,45 @@ fn handle_client(
                 head_only,
             )
         }
+        ("POST", "/api/network") => {
+            let tcp = json_u64(&body, "tcp_port")
+                .or_else(|| json_u64(&body, "p2p_port"))
+                .and_then(|value| u16::try_from(value).ok());
+            let udp = json_u64(&body, "udp_port")
+                .or_else(|| json_u64(&body, "p2p_udp_port"))
+                .and_then(|value| u16::try_from(value).ok());
+            let (Some(tcp), Some(udp)) = (tcp, udp) else {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"expected tcp_port and udp_port between 1 and 65535"}"#,
+                    head_only,
+                );
+            };
+            if tcp == 0 || udp == 0 || tcp == udp {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"TCP and UDP ports must be different and between 1 and 65535"}"#,
+                    head_only,
+                );
+            }
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::SetNetworkPorts {
+                    p2p_port: tcp,
+                    p2p_udp_port: udp,
+                });
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
         ("POST", "/api/render/auto") => {
             let enabled = std::str::from_utf8(&body)
                 .map(|text| text.replace(' ', "").contains("\"enabled\":true"))
@@ -938,6 +987,16 @@ a{color:var(--blue)}
     </div>
     <small class="muted">Public sessions use the level's own name as the key. Switching restarts the agent and reconnects BeamMP to the new level.</small>
   </section>
+  <section class="panel" id="networkPanel">
+    <h2>Network ports</h2>
+    <div class="row bwrow">
+      <span class="k">P2P TCP port</span><input id="p2pPort" type="number" min="1" max="65535" step="1" style="width:100px">
+      <span class="k">P2P UDP port</span><input id="p2pUdpPort" type="number" min="1" max="65535" step="1" style="width:100px">
+      <button onclick="applyPorts()">Save &amp; restart</button>
+      <span id="portsMsg" class="sub"></span>
+    </div>
+    <small class="muted">Saved to <code id="configPath">…</code>. TCP and UDP must differ. Changing ports restarts the agent and reconnects peers to the new seed port.</small>
+  </section>
   <section class="panel" id="bootstrapPanel">
     <h2>Bootstrap &amp; internet</h2>
     <div class="grid2">
@@ -1151,10 +1210,36 @@ async function applyBandwidth() {
   }
 }
 
+function renderPorts(d) {
+  const tcp = $('p2pPort'), udp = $('p2pUdpPort');
+  if (document.activeElement !== tcp) tcp.value = Number(d.p2p_port || 0);
+  if (document.activeElement !== udp) udp.value = Number(d.p2p_udp_port || 0);
+  $('configPath').textContent = d.config_path || 'config file';
+}
+
+async function applyPorts() {
+  const tcp = Math.round(Number($('p2pPort').value));
+  const udp = Math.round(Number($('p2pUdpPort').value));
+  if (!(tcp >= 1 && tcp <= 65535) || !(udp >= 1 && udp <= 65535) || tcp === udp) {
+    $('portsMsg').textContent = 'Enter two different ports between 1 and 65535.';
+    return;
+  }
+  $('portsMsg').textContent = 'Saving and restarting…';
+  try {
+    const response = await fetch('/api/network', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({tcp_port: tcp, udp_port: udp})});
+    if (!response.ok) throw new Error(await response.text());
+    $('portsMsg').textContent = 'Saved. Agent restarting; reconnecting peers…';
+    setTimeout(() => location.reload(), 4000);
+  } catch (error) {
+    $('portsMsg').textContent = 'Could not save: ' + error.message;
+  }
+}
+
 function render(d) {
   $('name').textContent = d.name;
   if (!sessionInitialized && d.map) { initSession(d); sessionInitialized = true; }
   renderBandwidth(d);
+  renderPorts(d);
   $('mode').textContent = d.mode;
   $('uptime').textContent = 'up ' + fmtDur(d.uptime_ms);
   const st = d.stats;

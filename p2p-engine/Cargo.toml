@@ -9,6 +9,8 @@ readme = "README.md"
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [lib]
 name = "p2p_netcode"

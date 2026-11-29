@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /opt/beammmo
+cd /opt/beammo
 NAME="${USER:-Player}"
 SEED="${1:-}"
 if [ -z "$SEED" ]; then
@@ -8,12 +8,11 @@ if [ -z "$SEED" ]; then
 fi
 if [ -z "$SEED" ]; then
   echo "Starting BeamMMO host..."
-  exec ./beam-p2p-agent --host --name "$NAME" --key italy \
-    --map /levels/italy/info.json --port 30814 \
-    --p2p-port 41255 --p2p-udp-port 59076 --web-port 8420 --verbose
+  exec ./beam-p2p-agent --host --name "$NAME" --port 30814 \
+    --web-port 8420 --verbose
 else
   echo "Joining $SEED..."
-  exec ./beam-p2p-agent --name "$NAME" --key italy \
-    --map /levels/italy/info.json --seed "$SEED" --port 30814 \
-    --p2p-port 0 --p2p-udp-port 0 --web-port 8420 --no-port-forward --verbose
+  exec ./beam-p2p-agent --name "$NAME" --seed "$SEED" --port 30814 \
+    --p2p-port 0 --p2p-udp-port 0 --web-port 8420 \
+    --no-port-forward --verbose
 fi

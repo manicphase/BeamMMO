@@ -626,6 +626,9 @@ impl Agent {
         dashboard.upload_bps = self.node.upload_bps();
         dashboard.download_bps = self.node.download_bps();
         dashboard.bands = self.node.bands();
+        dashboard.p2p_port = self.p2p_port;
+        dashboard.p2p_udp_port = self.fast_udp_port;
+        dashboard.config_path = AgentConfig::config_path().display().to_string();
         dashboard.beammp_launcher = self.beammp_launcher.clone();
         dashboard.max_render_cars = self.max_render_cars;
         dashboard.rendered_cars = self.rendered_cars() as u32;
@@ -932,6 +935,9 @@ impl Agent {
                     self.cfg.download_bps = download_bps;
                     self.node.set_upload_bps(upload_bps);
                     self.node.set_download_bps(download_bps);
+                    if let Err(error) = self.cfg.save() {
+                        self.log(format!("could not save config: {error}"));
+                    }
                     self.log(format!(
                         "bandwidth targets set: upload {} KiB/s, download {} KiB/s",
                         upload_bps / 1024,
@@ -940,14 +946,37 @@ impl Agent {
                 }
                 web::DashboardAction::SwitchSession { key, map } => {
                     self.log(format!("switching session to key '{key}' on {map}"));
+                    self.cfg.key = key.clone();
+                    self.cfg.map = map.clone();
+                    if let Err(error) = self.cfg.save() {
+                        self.log(format!("could not save config: {error}"));
+                    }
                     self.pending_restart = Some((key, map));
+                }
+                web::DashboardAction::SetNetworkPorts {
+                    p2p_port,
+                    p2p_udp_port,
+                } => {
+                    self.cfg.p2p_port = p2p_port;
+                    self.cfg.p2p_udp_port = p2p_udp_port;
+                    if let Err(error) = self.cfg.save() {
+                        self.log(format!("could not save config: {error}"));
+                    }
+                    self.log(format!(
+                        "network ports: TCP {p2p_port}, UDP {p2p_udp_port}; restarting"
+                    ));
+                    self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
                 }
                 web::DashboardAction::LaunchBeamMp => {
                     self.launch_beammp();
                 }
                 web::DashboardAction::SetMaxRenderCars(max_cars) => {
                     self.cfg.auto_render = false;
+                    self.cfg.max_render_cars = max_cars;
                     self.max_render_cars = max_cars;
+                    if let Err(error) = self.cfg.save() {
+                        self.log(format!("could not save config: {error}"));
+                    }
                     self.enforce_render_cap();
                     self.log(if max_cars == 0 {
                         "manual render cap: all remote cars".to_string()
@@ -1071,6 +1100,8 @@ impl Agent {
                 arg.as_str(),
                 "--key"
                     | "--map"
+                    | "--p2p-port"
+                    | "--p2p-udp-port"
                     | "--upload-bps"
                     | "--bandwidth"
                     | "--download-bps"
@@ -1101,6 +1132,10 @@ impl Agent {
         args.push(key.to_string());
         args.push("--map".to_string());
         args.push(map.to_string());
+        args.push("--p2p-port".to_string());
+        args.push(self.cfg.p2p_port.to_string());
+        args.push("--p2p-udp-port".to_string());
+        args.push(self.cfg.p2p_udp_port.to_string());
         args.push("--upload-bps".to_string());
         args.push(self.cfg.upload_bps.to_string());
         args.push("--download-bps".to_string());

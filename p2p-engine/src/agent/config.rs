@@ -1,4 +1,7 @@
 use std::env;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
 
 use crate::interest::Radii;
 
@@ -81,6 +84,131 @@ pub struct AgentConfig {
     pub auto_render: bool,
     /// Target local game-feed updates per second for auto render.
     pub render_target_ups: u32,
+}
+
+/// Settings persisted between runs. Command-line flags still win over these
+/// values, so a deliberate `--p2p-port` override is respected.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedConfig {
+    pub key: String,
+    pub map: String,
+    pub p2p_port: u16,
+    pub p2p_udp_port: u16,
+    pub upload_bps: u32,
+    pub download_bps: u32,
+    pub max_render_cars: u32,
+    pub auto_render: bool,
+    pub render_target_ups: u32,
+}
+
+impl Default for SavedConfig {
+    fn default() -> Self {
+        let cfg = AgentConfig::default();
+        Self {
+            key: cfg.key,
+            map: cfg.map,
+            p2p_port: cfg.p2p_port,
+            p2p_udp_port: cfg.p2p_udp_port,
+            upload_bps: cfg.upload_bps,
+            download_bps: cfg.download_bps,
+            max_render_cars: cfg.max_render_cars,
+            auto_render: cfg.auto_render,
+            render_target_ups: cfg.render_target_ups,
+        }
+    }
+}
+
+impl SavedConfig {
+    /// `BEAM_CONFIG_PATH` overrides the location (useful for tests and portable
+    /// installs). Otherwise use the platform config directory.
+    pub fn path() -> PathBuf {
+        if let Some(path) = env::var_os("BEAM_CONFIG_PATH") {
+            if !path.is_empty() {
+                return PathBuf::from(path);
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(appdata) = env::var_os("APPDATA") {
+                return PathBuf::from(appdata).join("BeamMMO").join("config.json");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join("Library/Application Support/BeamMMO")
+                    .join("config.json");
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Some(config) = env::var_os("XDG_CONFIG_HOME") {
+                return PathBuf::from(config).join("beammo").join("config.json");
+            }
+            if let Some(home) = env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join(".config")
+                    .join("beammo")
+                    .join("config.json");
+            }
+        }
+        PathBuf::from("beammo-config.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::path();
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
+        std::fs::write(&path, text).map_err(|error| error.to_string())
+    }
+
+    pub fn apply_to(&self, cfg: &mut AgentConfig) {
+        cfg.key = self.key.clone();
+        cfg.map = self.map.clone();
+        cfg.p2p_port = self.p2p_port;
+        cfg.p2p_udp_port = self.p2p_udp_port;
+        cfg.upload_bps = self.upload_bps.max(1);
+        cfg.download_bps = self.download_bps.max(1);
+        cfg.max_render_cars = self.max_render_cars;
+        cfg.auto_render = self.auto_render;
+        cfg.render_target_ups = self.render_target_ups.max(1);
+    }
+
+    pub fn from_cfg(cfg: &AgentConfig) -> Self {
+        Self {
+            key: cfg.key.clone(),
+            map: cfg.map.clone(),
+            p2p_port: cfg.p2p_port,
+            p2p_udp_port: cfg.p2p_udp_port,
+            upload_bps: cfg.upload_bps,
+            download_bps: cfg.download_bps,
+            max_render_cars: cfg.max_render_cars,
+            auto_render: cfg.auto_render,
+            render_target_ups: cfg.render_target_ups,
+        }
+    }
+}
+
+impl AgentConfig {
+    pub fn config_path() -> PathBuf {
+        SavedConfig::path()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        SavedConfig::from_cfg(self).save()
+    }
 }
 
 impl Default for AgentConfig {
@@ -185,12 +313,16 @@ impl AgentConfig {
     }
 
     pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Self, String> {
+        let args: Vec<String> = args.into_iter().collect();
         let mut cfg = Self {
             hub_token: env::var("BEAM_HUB_TOKEN")
                 .ok()
                 .filter(|token| !token.trim().is_empty()),
             ..Self::default()
         };
+        if !args.iter().any(|arg| arg == "--no-config") {
+            SavedConfig::load().apply_to(&mut cfg);
+        }
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
             let mut value = |name: &str| -> Result<String, String> {
@@ -252,6 +384,7 @@ impl AgentConfig {
                         .parse()
                         .map_err(|_| "--render-target-ups must be updates/second".to_string())?
                 }
+                "--no-config" => {}
                 "--no-peer-cache" => cfg.peer_cache = false,
                 "--peer-cache" => {
                     cfg.peer_cache = true;
@@ -404,6 +537,7 @@ OPTIONS:
   --verbose, -v               Log discovered peers and connection changes.
   --peer-cache <FILE>         Remember peers in FILE for seedless bootstrapping.
   --no-peer-cache             Do not read/write the peer cache.
+  --no-config                 Do not load the saved config file.
   --web-port <PORT>           Dashboard port (default 8420, 0 = ephemeral).
   --web-bind <ADDR>           Dashboard bind address (default 127.0.0.1).
   --no-web                    Disable the web dashboard.
