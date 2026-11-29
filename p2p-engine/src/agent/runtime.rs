@@ -2003,20 +2003,35 @@ impl Agent {
         };
         // Rank every known car by distance from the local player. Only the
         // nearest `max_render_cars` are allowed into the local game.
+        let local_position = self.node.position();
         let mut candidates: Vec<(f32, PeerId, u16, u8)> = Vec::new();
         for (owner, player) in &self.remotes {
             if !player.visible {
                 continue;
             }
-            let distance = self
+            let peer_distance = self
                 .node
                 .peer_snapshot(*owner)
                 .map(|peer| peer.distance)
                 .unwrap_or(f32::MAX);
             for (vid, vehicle) in &player.vehicles {
-                if vehicle.car.is_some() {
-                    candidates.push((distance, *owner, *vid, player.pid));
+                if vehicle.car.is_none() {
+                    continue;
                 }
+                // Rank by this car's own last position. A player can own many
+                // cars spread across the map; using the peer distance would
+                // treat every one of them as if it were at the player's
+                // single network position.
+                let distance = vehicle
+                    .position
+                    .as_deref()
+                    .or(vehicle.car.as_deref())
+                    .and_then(beam::extract_pos)
+                    .map(|pos| {
+                        local_position.distance(crate::math::Vec3::new(pos[0], pos[1], pos[2]))
+                    })
+                    .unwrap_or(peer_distance);
+                candidates.push((distance, *owner, *vid, player.pid));
             }
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
