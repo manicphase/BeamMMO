@@ -2003,17 +2003,24 @@ impl Agent {
         };
         // Rank every known car by distance from the local player. Only the
         // nearest `max_render_cars` are allowed into the local game.
+        // Without a local position every car would be measured against the
+        // origin, which produces nonsense nearest sets. Wait for a real local
+        // position instead.
+        if self.local_positions.is_empty() {
+            return;
+        }
         let local_position = self.node.position();
+        if !local_position.x.is_finite()
+            || !local_position.y.is_finite()
+            || !local_position.z.is_finite()
+        {
+            return;
+        }
         let mut candidates: Vec<(f32, PeerId, u16, u8)> = Vec::new();
         for (owner, player) in &self.remotes {
             if !player.visible {
                 continue;
             }
-            let peer_distance = self
-                .node
-                .peer_snapshot(*owner)
-                .map(|peer| peer.distance)
-                .unwrap_or(f32::MAX);
             for (vid, vehicle) in &player.vehicles {
                 if vehicle.car.is_none() {
                     continue;
@@ -2027,10 +2034,14 @@ impl Agent {
                     .as_deref()
                     .or(vehicle.car.as_deref())
                     .and_then(beam::extract_pos)
+                    .filter(|pos| pos.iter().all(|value| value.is_finite()))
                     .map(|pos| {
                         local_position.distance(crate::math::Vec3::new(pos[0], pos[1], pos[2]))
                     })
-                    .unwrap_or(peer_distance);
+                    // Missing/non-finite data must never be treated as [0,0,0]
+                    // or as the peer's position. Rank it last so it cannot
+                    // enter the nearest set until a real position arrives.
+                    .unwrap_or(f32::MAX);
                 candidates.push((distance, *owner, *vid, player.pid));
             }
         }
