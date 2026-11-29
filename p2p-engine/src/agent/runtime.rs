@@ -1970,7 +1970,7 @@ impl Agent {
                 self.max_render_cars = next_cap;
                 adjusted = Some(next_cap);
             }
-        } else if avg > high && self.max_render_cars > 0 {
+        } else if avg > high && self.max_render_cars > 0 && self.max_render_cars < active_cap {
             let next_cap = self.max_render_cars.saturating_add(1);
             if next_cap >= active_cap {
                 // Use the real active count rather than 0 ("all"); 0 made the
