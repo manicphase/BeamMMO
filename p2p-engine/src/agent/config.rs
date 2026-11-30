@@ -244,7 +244,7 @@ impl Default for AgentConfig {
             stun: true,
             verbose: false,
             web_port: 8420,
-            web_bind: "127.0.0.1".to_string(),
+            web_bind: "0.0.0.0".to_string(),
             no_web: false,
             peer_cache: true,
             peer_cache_path: None,
