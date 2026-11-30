@@ -1375,6 +1375,11 @@ impl Agent {
                             self.cfg.server_key()
                         ),
                     );
+                    // No peer or vehicle from the previous map belongs to the
+                    // new swarm. Reset the remote world before reconnecting.
+                    self.remotes.clear();
+                    self.local_spawns.clear();
+                    self.local_positions.clear();
                     // Recreate the P2P session only when the map name (and thus
                     // the swarm key) actually changes. A path change from
                     // info.json to main.level.json stays in the same swarm and
