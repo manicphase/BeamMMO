@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -73,6 +74,179 @@ struct RemotePlayer {
     vehicles: HashMap<u16, RemoteVehicle>,
 }
 
+struct TrafficRelay {
+    child: Child,
+    tcp: TcpStream,
+    next_vid: u16,
+    ids: HashMap<u64, u16>,
+}
+
+impl Drop for TrafficRelay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl TrafficRelay {
+    fn start(cfg: &AgentConfig) -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let port = if cfg.game_port <= 64_535 {
+            cfg.game_port + 1000
+        } else {
+            32_500
+        };
+        let name = beam::sanitize_name(&format!("{} (AI)", cfg.name));
+        let child = Command::new(exe)
+            .args([
+                "--name",
+                &name,
+                "--key",
+                &cfg.key,
+                "--map",
+                &cfg.map,
+                "--port",
+                &port.to_string(),
+                "--p2p-port",
+                "0",
+                "--p2p-udp-port",
+                "0",
+                "--seed",
+                &format!("127.0.0.1:{}", cfg.p2p_port),
+                "--no-web",
+                "--no-open-dashboard",
+                "--no-port-forward",
+                "--no-peer-cache",
+                "--no-config",
+                "--upload-bps",
+                "262144",
+                "--download-bps",
+                "1048576",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("ai traffic child: {e}"))?;
+
+        let mut stream = None;
+        for _ in 0..50 {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+        let mut tcp = stream.ok_or_else(|| "ai traffic game port did not open".to_string())?;
+        tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
+        tcp.set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
+
+        fn send_frame(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> {
+            stream
+                .write_all(&(data.len() as u32).to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            stream.write_all(data).map_err(|e| e.to_string())
+        }
+        fn read_exact(stream: &mut TcpStream, n: usize) -> Result<Vec<u8>, String> {
+            let mut b = vec![0u8; n];
+            stream.read_exact(&mut b).map_err(|e| e.to_string())?;
+            Ok(b)
+        }
+        fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+            let h = read_exact(stream, 4)?;
+            let n = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
+            if n > 8 * 1024 * 1024 {
+                return Err("ai traffic frame too large".into());
+            }
+            read_exact(stream, n)
+        }
+
+        stream_handshake(&mut tcp, send_frame, read_frame)?;
+        Ok(Self {
+            child,
+            tcp,
+            next_vid: 1,
+            ids: HashMap::new(),
+        })
+    }
+
+    fn push(&mut self, frame: &serde_json::Value) -> Result<(), String> {
+        let Some(cars) = frame.as_array() else {
+            return Ok(());
+        };
+        for car in cars {
+            let Some(id) = car.get("id").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let vid = if let Some(vid) = self.ids.get(&id) {
+                *vid
+            } else {
+                let vid = self.next_vid;
+                self.next_vid = self.next_vid.wrapping_add(1).max(1);
+                self.ids.insert(id, vid);
+                let mut c = car.clone();
+                if let Some(obj) = c.as_object_mut() {
+                    obj.insert("pid".into(), serde_json::json!(0));
+                    obj.insert("vid".into(), serde_json::json!(vid));
+                    obj.insert(
+                        "jbm".into(),
+                        car.get("model")
+                            .cloned()
+                            .unwrap_or(serde_json::json!("simple_traffic")),
+                    );
+                }
+                let msg = format!("Os:0:{}", c);
+                ai_write_frame(&mut self.tcp, msg.as_bytes())?;
+                vid
+            };
+            if let Some(pos) = car.get("pos") {
+                let pos_json = serde_json::json!({
+                    "tim": 0.0,
+                    "pos": pos,
+                    "rot": car.get("rot").cloned().unwrap_or(serde_json::json!([0,0,1,0])),
+                    "vel": [0,0,0],
+                    "rvel": [0,0,0],
+                    "ping": 0.01
+                });
+                let msg = format!("Zp:0-{}:{}", vid, pos_json);
+                ai_write_frame(&mut self.tcp, msg.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn stream_handshake<F, G>(tcp: &mut TcpStream, send: F, read: G) -> Result<(), String>
+where
+    F: Fn(&mut TcpStream, &[u8]) -> Result<(), String>,
+    G: Fn(&mut TcpStream) -> Result<Vec<u8>, String>,
+{
+    tcp.write_all(b"C").map_err(|e| e.to_string())?;
+    send(tcp, b"VC2.3.0")?;
+    if read(tcp)? != b"A" {
+        return Err("unexpected ai handshake A".into());
+    }
+    send(tcp, b"offline-key")?;
+    let _pid = read(tcp)?;
+    send(tcp, b"SR")?;
+    let _ = read(tcp)?;
+    send(tcp, b"Done")?;
+    let _u = read(tcp)?;
+    let _m = read(tcp)?;
+    send(tcp, b"H")?;
+    Ok(())
+}
+
+fn ai_write_frame(tcp: &mut TcpStream, data: &[u8]) -> Result<(), String> {
+    tcp.write_all(&(data.len() as u32).to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    tcp.write_all(data).map_err(|e| e.to_string())
+}
+
 struct Agent {
     cfg: AgentConfig,
     shared: Arc<Shared>,
@@ -119,6 +293,10 @@ struct Agent {
     game_feed_rate_5s: f32,
     game_fps: Option<f32>,
     game_fps_at_ms: u64,
+    traffic_frame: Option<serde_json::Value>,
+    traffic_count: usize,
+    traffic_record_path: String,
+    traffic_relay: Option<TrafficRelay>,
     game_feed_samples: VecDeque<f32>,
     last_render_adjust_ms: u64,
 }
@@ -611,6 +789,10 @@ impl Agent {
             game_feed_rate_5s: 0.0,
             game_fps: None,
             game_fps_at_ms: 0,
+            traffic_frame: None,
+            traffic_count: 0,
+            traffic_record_path: String::new(),
+            traffic_relay: None,
             game_feed_samples: VecDeque::new(),
             last_render_adjust_ms: 0,
         })
@@ -644,6 +826,8 @@ impl Agent {
         dashboard.render_target_ups = self.cfg.render_target_ups;
         dashboard.render_target_fps = self.cfg.render_target_fps;
         dashboard.simplify_remote_vehicles = self.cfg.simplify_remote_vehicles;
+        dashboard.traffic_cars = self.traffic_count as u32;
+        dashboard.traffic_record_path = self.traffic_record_path.clone();
         dashboard.game_feed_age_ms = if self.connection.is_some() {
             self.now.saturating_sub(self.last_game_packet_ms)
         } else {
@@ -827,6 +1011,17 @@ impl Agent {
             }
             self.handle_dashboard_actions();
             self.poll_beammp();
+            if self.cfg.host && !self.cfg.map.is_empty() && self.traffic_relay.is_none() {
+                match TrafficRelay::start(&self.cfg) {
+                    Ok(relay) => {
+                        self.traffic_relay = Some(relay);
+                        self.log("AI traffic group started");
+                    }
+                    Err(error) => {
+                        self.log(format!("AI traffic group unavailable: {error}"));
+                    }
+                }
+            }
             if self.now >= self.next_render_rebalance {
                 self.next_render_rebalance = self.now + 2_000;
                 self.auto_adjust_render();
@@ -1369,6 +1564,10 @@ impl Agent {
             Ok(s) => s,
             Err(_) => return,
         };
+        if let Some(json) = text.strip_prefix("BMMTraffic:") {
+            self.ingest_traffic(json);
+            return;
+        }
         if let Some(fps) = text.strip_prefix("BMMFPS:") {
             if let Ok(fps) = fps.trim().parse::<f32>() {
                 if fps.is_finite() && fps > 0.0 && fps <= 1000.0 {
@@ -1402,6 +1601,7 @@ impl Agent {
                     );
                     // No peer or vehicle from the previous map belongs to the
                     // new swarm. Reset the remote world before reconnecting.
+                    self.traffic_relay = None;
                     self.remotes.clear();
                     self.local_spawns.clear();
                     self.local_positions.clear();
@@ -1430,6 +1630,42 @@ impl Agent {
             b'E' => self.on_local_event(text),
             b'C' => self.on_local_chat(text),
             _ => {}
+        }
+    }
+
+    fn ingest_traffic(&mut self, json: &str) {
+        if !self.cfg.host {
+            return;
+        }
+        let frame: serde_json::Value = match serde_json::from_str(json) {
+            Ok(frame) => frame,
+            Err(_) => return,
+        };
+        let Some(cars) = frame.as_array() else {
+            return;
+        };
+        self.traffic_count = cars.len();
+        self.traffic_frame = Some(frame.clone());
+        if let Some(relay) = self.traffic_relay.as_mut() {
+            if let Err(error) = relay.push(&frame) {
+                self.log(format!("ai traffic relay: {error}"));
+            }
+        }
+        if self.traffic_record_path.is_empty() {
+            let dir = AgentConfig::config_path()
+                .parent()
+                .map(|p| p.join("traffic"))
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let _ = std::fs::create_dir_all(&dir);
+            let name = self.cfg.map_name();
+            self.traffic_record_path = dir.join(format!("{name}.jsonl")).display().to_string();
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.traffic_record_path)
+        {
+            let _ = writeln!(file, "{{\"t\":{},\"cars\":{}}}", self.now, json);
         }
     }
 
@@ -1807,6 +2043,9 @@ impl Agent {
                 spawns,
                 positions,
             } => {
+                if self.cfg.host && name.trim().ends_with("(AI)") {
+                    return;
+                }
                 {
                     let player = self.ensure_remote(owner);
                     player.name = beam::sanitize_name(&name);
@@ -1847,6 +2086,9 @@ impl Agent {
                 vid,
                 car,
             } => {
+                if self.cfg.host && name.trim().ends_with("(AI)") {
+                    return;
+                }
                 if self.cfg.verbose {
                     println!("[p2p] spawn from {owner} vid={vid}");
                 }

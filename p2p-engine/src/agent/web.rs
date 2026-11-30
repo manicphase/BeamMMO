@@ -153,6 +153,8 @@ pub struct Dashboard {
     pub simplify_remote_vehicles: bool,
     pub fps: Option<f32>,
     pub fps_age_s: u64,
+    pub traffic_cars: u32,
+    pub traffic_record_path: String,
     pub game_feed_age_ms: u64,
     pub game_feed_rate: f32,
     pub game_feed_rate_5s: f32,
