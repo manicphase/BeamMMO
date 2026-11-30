@@ -1101,6 +1101,8 @@ a{color:var(--blue)}
     </div>
     <div class="row bwrow">
       <label><input id="autoRender" type="checkbox" checked onchange="applyRenderAuto()"> Auto-adjust rendered cars</label>
+    </div>
+    <div class="row bwrow">
       <span class="k">Target updates/s</span><input id="renderTarget" type="number" min="1" max="240" step="1" style="width:80px" value="50" oninput="renderDirty=true">
       <button onclick="applyRenderAuto()">Apply</button>
       <span id="autoRenderMsg" class="sub"></span>
