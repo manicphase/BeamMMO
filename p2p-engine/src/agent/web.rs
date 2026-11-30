@@ -1017,13 +1017,13 @@ a{color:var(--blue)}
       <div class="qstep"><span class="num">4</span><div><div class="k">Invite</div><div>Share the seed <code id="quickSeed">…</code> and key <code id="quickKey">…</code>, or send the guest package. <button class="mini" onclick="copyQuickInvite()">Copy command</button></div></div></div>
     </div>
     <pre id="quickInvite"></pre>
-    <small class="muted">First Italy load can take a few minutes while BeamNG cooks textures. Change the public level in <a href='#sessionPanel'>Public session by level</a>. <span id="quickMsg"></span></small>
+    <small class="muted">Load any map in BeamNG; BeamMMO creates the server session from the live map name. <span id="quickMsg"></span></small>
   </section>
   <section class="panel" id="sessionPanel">
     <h2>Session and server key</h2>
     <div class="row">
-      <span class="k">Level</span>
-      <select id="levelSelect" onchange="levelChanged()"></select>
+      <span class="k">Running map</span>
+      <input id="runningMap" readonly placeholder="waiting for game">
       <span id="publicKey" class="sub"></span>
     </div>
     <div class="row">
@@ -1035,10 +1035,10 @@ a{color:var(--blue)}
     <div class="row">
       <span class="k">Server key</span>
       <input id="serverKey" placeholder="public" oninput="updateSessionLabels()">
-      <button id="sessionApply" onclick="applySession()">Switch session</button>
+      <button id="sessionApply" onclick="applySession()">Save key</button>
       <span id="sessionMsg" class="sub"></span>
     </div>
-    <small class="muted">Swarm key template is <code>&lt;map&gt;_&lt;key&gt;</code>, e.g. <code>italy_public</code>. Changing the level or key restarts the agent and reconnects the native client.</small>
+    <small class="muted">Swarm key template is <code>&lt;map&gt;_&lt;key&gt;</code>, e.g. <code>italy_public</code>. The map comes from the running game; changing the key recreates the session and reconnects the native client.</small>
   </section>
   <section class="panel" id="networkPanel">
     <h2>Network ports</h2>
@@ -1125,6 +1125,7 @@ const LEVELS = [
   ['smallgrid','Small Grid'], ['template','Template']
 ];
 let sessionInitialized = false;
+let currentMap = '';
 let portsDirty = false;
 let nameDirty = false;
 let bwDirty = false;
@@ -1164,24 +1165,17 @@ async function launchBeamMp() {
 }
 
 function initSession(d) {
-  const current = (d.map || '').replace('/levels/', '').replace('/info.json', '') || 'italy';
-  const select = $('levelSelect');
-  if (select.value !== current && [...select.options].some(o => o.value === current)) {
-    select.value = current;
-  }
+  currentMap = levelIdFromMap(d.map);
+  $('runningMap').value = currentMap || 'waiting for game';
   $('serverKey').value = d.key || 'public';
   updateSessionLabels();
   if (!nameDirty && document.activeElement !== $('playerName')) $('playerName').value = d.name || 'Player';
 }
 
-function levelChanged() {
-  updateSessionLabels();
-}
-
 function updateSessionLabels() {
-  const level = $('levelSelect').value || 'italy';
+  const level = currentMap;
   const key = $('serverKey').value.trim() || 'public';
-  $('publicKey').textContent = 'Swarm key: ' + level + '_' + key;
+  $('publicKey').textContent = level ? 'Swarm key: ' + level + '_' + key : 'Waiting for the running game to report its map';
 }
 
 function renderName(d) {
@@ -1204,12 +1198,12 @@ async function applyName() {
 }
 
 async function applySession() {
-  const level = $('levelSelect').value;
+  const level = currentMap;
   const map = '/levels/' + level + '/info.json';
   const key = $('serverKey').value.trim() || 'public';
-  if (!level || !key) { $('sessionMsg').textContent = 'Choose a level and enter a key.'; return; }
+  if (!level) { $('sessionMsg').textContent = 'Load a map in BeamNG first; BeamMMO creates the server automatically.'; return; }
   $('sessionApply').disabled = true;
-  $('sessionMsg').textContent = 'Switching to ' + level + '_' + key + '…';
+  $('sessionMsg').textContent = 'Saving ' + level + '_' + key + '…';
   try {
     const response = await fetch('/api/session', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, map})});
     if (!response.ok) throw new Error(await response.text());
@@ -1217,7 +1211,7 @@ async function applySession() {
     setTimeout(() => location.reload(), 3500);
   } catch (error) {
     $('sessionApply').disabled = false;
-    $('sessionMsg').textContent = 'Could not switch: ' + error.message;
+    $('sessionMsg').textContent = 'Could not save: ' + error.message;
   }
 }
 
@@ -1309,9 +1303,21 @@ async function applyPorts() {
   }
 }
 
+function renderBandwidth(d) {
+  // Bandwidth totals are shown in the status cards below.
+}
+
 function render(d) {
   $('name').textContent = d.name;
   if (!sessionInitialized && d.map) { initSession(d); sessionInitialized = true; }
+  const liveMap = levelIdFromMap(d.map);
+  if (liveMap && liveMap !== currentMap) {
+    currentMap = liveMap;
+    $('runningMap').value = liveMap;
+    updateSessionLabels();
+  } else if (!liveMap) {
+    $('runningMap').value = 'waiting for game';
+  }
   renderBandwidth(d);
   renderPorts(d);
   renderName(d);

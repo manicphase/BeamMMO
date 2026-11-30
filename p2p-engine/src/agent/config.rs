@@ -185,7 +185,8 @@ impl SavedConfig {
             cfg.name = self.name.clone();
         }
         cfg.key = self.key.clone();
-        cfg.map = self.map.clone();
+        // The live game reports the map; do not preselect or restore one.
+        // cfg.map stays empty until a BMMap packet arrives.
         cfg.p2p_port = self.p2p_port;
         cfg.p2p_udp_port = self.p2p_udp_port;
         cfg.upload_bps = self.upload_bps.max(1);
@@ -229,7 +230,7 @@ impl Default for AgentConfig {
             key: "public".to_string(),
             name: "Player".to_string(),
             role: "USER".to_string(),
-            map: "/levels/italy/info.json".to_string(),
+            map: String::new(),
             game_port: 30814,
             p2p_port: 41255,
             p2p_udp_port: 59076,
@@ -496,9 +497,6 @@ impl AgentConfig {
                 "--help" | "-h" => return Err(HELP.to_string()),
                 other => return Err(format!("unknown argument '{other}'")),
             }
-        }
-        if cfg.map.trim().is_empty() {
-            return Err("--map must not be empty".into());
         }
         if cfg.private_mode {
             if cfg.host || cfg.seed_only {
