@@ -1069,6 +1069,15 @@ impl Agent {
     }
 
     fn launch_beamng(&mut self) {
+        // BeamNG's mod manager may prune the mounted zip after loading it. Put
+        // it back before every launch so the native client is always present.
+        if let Some(user_path) = beamng_user_path() {
+            if let Err(error) = install_native_mod(&user_path) {
+                self.log(format!(
+                    "could not refresh native mod before launch: {error}"
+                ));
+            }
+        }
         let Some(game) = find_beamng_game() else {
             self.beammp_state = "error: BeamNG not found".to_string();
             self.log("could not find BeamNG.drive; launch it from Steam");
