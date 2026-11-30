@@ -2099,9 +2099,16 @@ impl Agent {
         let avg = self.game_feed_rate_5s;
         let low = target * 0.85;
         let high = target * 1.15;
-        let active_cap = u32::try_from(self.visible_car_count())
-            .unwrap_or(u32::MAX)
-            .max(1);
+        // Grow toward every remote car we know about, not just the cars that
+        // currently happen to be inside the radius. The update-rate target and
+        // the ten-second cooldown still decide when to stop.
+        let total_cars = self
+            .remotes
+            .values()
+            .flat_map(|player| player.vehicles.values())
+            .filter(|vehicle| vehicle.car.is_some())
+            .count();
+        let active_cap = u32::try_from(total_cars).unwrap_or(u32::MAX).max(1);
         let mut adjusted = None;
         if avg < low {
             let next_cap = if self.max_render_cars == 0 {
