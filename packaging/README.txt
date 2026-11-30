@@ -1,9 +1,9 @@
 BeamMMO v0.0.4
 ==============
 
-BeamMMO runs BeamNG.drive through a peer-to-peer BeamMP swarm. The installer
-contains the BeamMMO agent, the official BeamMP Launcher, the BeamMP client mod
-(including licenses) and this guide.
+BeamMMO runs BeamNG.drive through a peer-to-peer swarm. The installer contains
+the BeamMMO agent, the native BeamMMO game client and this guide. BeamMP does
+not need to be installed separately.
 
 Requirements
 ------------
@@ -17,8 +17,8 @@ Quick start (host)
 1. Launch BeamMMO from the Start Menu (Windows) or the Beammo app (Linux).
 2. Leave the seed prompt blank and press Enter to host.
 3. The dashboard opens automatically. It shows the seed and key to share.
-4. Use the dashboard's Launch BeamMP button or the BeamMP Launcher shortcut.
-   Both pass --no-download so the BeamMMO queue-fixed client is kept.
+4. Use the dashboard's Launch BeamNG button. BeamNG opens with the native
+   BeamMMO client installed; open the Apps menu and add the BeamMMO panel.
 5. In BeamMP choose Direct Connect and enter: 127.0.0.1:30814
 6. Spawn a vehicle. The dashboard's local vehicle count should be 1.
 
@@ -26,8 +26,7 @@ Quick start (join)
 ------------------
 1. Launch BeamMMO.
 2. Enter the host's seed, e.g. 203.0.113.10:41255, and press Enter.
-3. Use the dashboard's Launch BeamMP button, or start BeamMP Launcher from the
-   installed shortcut (it passes --no-download).
+3. Use the dashboard's Launch BeamNG button.
 4. Direct Connect to 127.0.0.1:30814.
 5. Spawn a vehicle.
 
@@ -77,5 +76,6 @@ Troubleshooting
 
 Licenses
 --------
-BeamMMO is AGPL-3.0. The bundled BeamMP Launcher and client are AGPL-3.0.
+BeamMMO is AGPL-3.0. The native client is derived from the AGPL-3.0 BeamMP
+client; no BeamMP installation is required.
 See the LICENSES folder.

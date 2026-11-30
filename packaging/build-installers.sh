@@ -12,9 +12,7 @@ mkdir -p "$STAGE/windows" "$STAGE/linux/opt/beammo" "$STAGE/linux/DEBIAN" \
 
 # --- Windows installer ---
 cp "$ROOT/p2p-engine/target/x86_64-pc-windows-gnu/release/beam-p2p-agent.exe" "$STAGE/windows/"
-cp "$GUEST/windows/BeamMP-Launcher.exe" "$STAGE/windows/"
 cp "$ROOT/packaging/windows/BeamMMO.cmd" "$STAGE/windows/"
-cp "$GUEST/beammp.zip" "$STAGE/windows/"
 cp "$ROOT/packaging/README.txt" "$STAGE/windows/README.txt"
 cp -r "$GUEST/LICENSES" "$STAGE/windows/LICENSES"
 cp "$ROOT/packaging/windows/BeamMMO.nsi" "$STAGE/windows/"
@@ -31,16 +29,13 @@ mv "$STAGE/windows/BeamMMO-Setup-$VERSION.exe" "$OUT/BeamMMO-Setup-$VERSION.exe"
 
 # --- Linux .deb ---
 cp "$ROOT/p2p-engine/target/release/beam-p2p-agent" "$STAGE/linux/opt/beammo/"
-cp "$GUEST/linux/BeamMP-Launcher" "$STAGE/linux/opt/beammo/"
 cp "$ROOT/packaging/linux/start-agent.sh" "$STAGE/linux/opt/beammo/start-agent.sh"
-cp "$GUEST/beammp.zip" "$STAGE/linux/opt/beammo/"
 cp "$ROOT/packaging/README.txt" "$STAGE/linux/opt/beammo/README.txt"
 cp -r "$GUEST/LICENSES" "$STAGE/linux/opt/beammo/LICENSES"
 cp "$ROOT/packaging/README.txt" "$STAGE/linux/usr/share/doc/beammo/README.txt"
 cp "$ROOT/packaging/linux/beammo.desktop" "$STAGE/linux/usr/share/applications/"
-cp "$ROOT/packaging/linux/beammp-launcher.desktop" "$STAGE/linux/usr/share/applications/"
 ln -s /opt/beammo/start-agent.sh "$STAGE/linux/usr/bin/beammo"
-chmod 755 "$STAGE/linux/opt/beammo/beam-p2p-agent" "$STAGE/linux/opt/beammo/BeamMP-Launcher" "$STAGE/linux/opt/beammo/start-agent.sh"
+chmod 755 "$STAGE/linux/opt/beammo/beam-p2p-agent" "$STAGE/linux/opt/beammo/start-agent.sh"
 cp "$ROOT/packaging/linux/control" "$STAGE/linux/DEBIAN/control"
 chmod 644 "$STAGE/linux/DEBIAN/control"
 dpkg-deb --build --root-owner-group "$STAGE/linux" "$OUT/beammo_${VERSION}_amd64.deb"

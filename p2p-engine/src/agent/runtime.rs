@@ -552,15 +552,15 @@ impl Agent {
             dashboard.beammp_state = beammp_state.clone();
         }
         if let Some(user_path) = beamng_user_path() {
-            match install_beammp_fork(&user_path) {
+            match install_native_mod(&user_path) {
                 Ok(true) => {
-                    println!("  BeamMP client  : queue fork installed");
-                    web::push_log(&logs, "BeamMP client queue fork installed");
+                    println!("  BeamMMO client : native mod installed");
+                    web::push_log(&logs, "BeamMMO native mod installed");
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    println!("  BeamMP client  : fork not installed: {error}");
-                    web::push_log(&logs, format!("BeamMP client fork not installed: {error}"));
+                    println!("  BeamMMO client : not installed: {error}");
+                    web::push_log(&logs, format!("BeamMMO native mod not installed: {error}"));
                 }
             }
         }
@@ -1029,37 +1029,16 @@ impl Agent {
     }
 
     fn launch_beammp(&mut self) {
-        if self.connection.is_some() {
-            self.beammp_state = "game connected".to_string();
-            self.log("BeamMP Launcher is already connected to the game");
+        self.launch_beamng();
+    }
+
+    fn launch_beamng(&mut self) {
+        let Some(game) = find_beamng_game() else {
+            self.beammp_state = "error: BeamNG not found".to_string();
+            self.log("could not find BeamNG.drive; launch it from Steam");
             return;
-        }
-        if self.beammp_proc.is_some() {
-            match self
-                .beammp_proc
-                .as_mut()
-                .and_then(|child| child.try_wait().ok())
-                .flatten()
-            {
-                Some(_) => self.beammp_proc = None,
-                None => {
-                    self.beammp_state = "running".to_string();
-                    self.log("BeamMP Launcher is already running");
-                    return;
-                }
-            }
-        }
-        if self.beammp_launcher.is_empty() {
-            self.beammp_state = "not found".to_string();
-            self.log("cannot launch BeamMP: launcher not found (use --beammp-launcher)");
-            return;
-        }
-        let path = std::path::Path::new(&self.beammp_launcher);
-        let mut command = std::process::Command::new(path);
-        command.arg("--no-download");
-        if let Some(parent) = path.parent() {
-            command.current_dir(parent);
-        }
+        };
+        let mut command = std::process::Command::new(&game);
         command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1073,17 +1052,11 @@ impl Agent {
             Ok(child) => {
                 self.beammp_proc = Some(child);
                 self.beammp_state = "launched".to_string();
-                self.log(format!(
-                    "launched BeamMP Launcher: {}",
-                    self.beammp_launcher
-                ));
+                self.log(format!("launched BeamNG.drive: {}", game.display()));
             }
             Err(error) => {
                 self.beammp_state = format!("error: {error}");
-                self.log(format!(
-                    "failed to launch BeamMP Launcher {}: {error}",
-                    self.beammp_launcher
-                ));
+                self.log(format!("failed to launch BeamNG.drive: {error}"));
             }
         }
     }
@@ -2604,6 +2577,39 @@ fn open_dashboard(url: &str) {
     }
 }
 
+fn find_beamng_game() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = std::path::PathBuf::from(home);
+            for steam in [
+                home.join(".steam/steam"),
+                home.join(".steam/debian-installation"),
+                home.join(".local/share/Steam"),
+            ] {
+                candidates
+                    .push(steam.join("steamapps/common/BeamNG.drive/BinLinux/BeamNG.drive.x64"));
+            }
+        }
+        candidates.push(std::path::PathBuf::from(
+            "/usr/share/steam/steamapps/common/BeamNG.drive/BinLinux/BeamNG.drive.x64",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        for var in ["PROGRAMFILES(X86)", "PROGRAMFILES"] {
+            if let Some(base) = std::env::var_os(var) {
+                candidates.push(
+                    std::path::PathBuf::from(base)
+                        .join("Steam/steamapps/common/BeamNG.drive/Bin64/BeamNG.drive.x64.exe"),
+                );
+            }
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
 fn find_beammp_launcher(configured: Option<&str>) -> String {
     if let Some(path) = configured {
         let path = std::path::Path::new(path);
@@ -2732,17 +2738,59 @@ fn beamng_log_path() -> Option<std::path::PathBuf> {
 /// the "Events queued" button. This tiny extra BeamNG mod calls the client's own
 /// queue flush every 250 ms, independent of speed. It is separate from the
 /// BeamMP mod, so the BeamMP Launcher will not overwrite it.
-fn install_beammp_fork(user_path: &std::path::Path) -> Result<bool, String> {
-    let bytes = include_bytes!("../../assets/beammp-autoqueue.zip");
-    let dir = user_path.join("mods").join("multiplayer");
-    let path = dir.join("beammp.zip");
-    if std::fs::read(&path)
-        .map(|old| old == bytes)
-        .unwrap_or(false)
-    {
-        return Ok(false);
-    }
+fn install_native_mod(user_path: &std::path::Path) -> Result<bool, String> {
+    let bytes = include_bytes!("../../assets/beammo-native.zip");
+    let mods_dir = user_path.join("mods");
+    let dir = mods_dir.join("multiplayer");
+    let path = dir.join("beammo-native.zip");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
-    Ok(true)
+    let changed = std::fs::read(&path).map(|old| old != bytes).unwrap_or(true);
+    if changed {
+        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    }
+    activate_native_mod(&mods_dir, &path)?;
+    Ok(changed)
+}
+
+fn activate_native_mod(
+    mods_dir: &std::path::Path,
+    zip_path: &std::path::Path,
+) -> Result<(), String> {
+    let db_path = mods_dir.join("db.json");
+    let text = std::fs::read_to_string(&db_path)
+        .unwrap_or_else(|_| "{\"header\":{\"version\":1.1},\"mods\":{}}".to_string());
+    let mut root: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|_| serde_json::json!({"header":{"version":1.1},"mods":{}}));
+    let mods = root
+        .get_mut("mods")
+        .and_then(|value| value.as_object_mut())
+        .ok_or_else(|| "mods/db.json has no mods object".to_string())?;
+    mods.remove("multiplayerbeammp");
+    let metadata = std::fs::metadata(zip_path).map_err(|error| error.to_string())?;
+    let seconds = |time: std::io::Result<std::time::SystemTime>| {
+        time.ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0)
+    };
+    let entry = serde_json::json!({
+        "active": true,
+        "dateAdded": seconds(std::fs::metadata(zip_path).and_then(|m| m.created())),
+        "dirname": "/mods/multiplayer/",
+        "filename": "beammo-native.zip",
+        "fullpath": "/mods/multiplayer/beammo-native.zip",
+        "modType": "unknown",
+        "modname": "beammo-native",
+        "stat": {
+            "accesstime": seconds(metadata.accessed()),
+            "createtime": seconds(metadata.created()),
+            "filesize": metadata.len(),
+            "filetype": "file",
+            "modtime": seconds(metadata.modified()),
+            "readonly": metadata.permissions().readonly()
+        }
+    });
+    mods.insert("beammo-native".to_string(), entry);
+    let serialized = serde_json::to_string_pretty(&root).map_err(|error| error.to_string())?;
+    std::fs::write(&db_path, serialized).map_err(|error| error.to_string())
 }

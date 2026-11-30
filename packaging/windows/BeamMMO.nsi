@@ -29,15 +29,12 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "AGPL-3.0; see LICENSES"
 Section "BeamMMO" SecMain
   SetOutPath "$INSTDIR"
   File "beam-p2p-agent.exe"
-  File "BeamMP-Launcher.exe"
   File "BeamMMO.cmd"
-  File "beammp.zip"
   File "README.txt"
   File /r "LICENSES"
 
   CreateDirectory "$SMPROGRAMS\BeamMMO"
   CreateShortCut "$SMPROGRAMS\BeamMMO\BeamMMO.lnk" "$INSTDIR\BeamMMO.cmd" "" "$INSTDIR\beam-p2p-agent.exe" 0
-  CreateShortCut "$SMPROGRAMS\BeamMMO\BeamMP Launcher.lnk" "$INSTDIR\BeamMP-Launcher.exe" "--no-download"
   CreateShortCut "$SMPROGRAMS\BeamMMO\README.lnk" "$INSTDIR\README.txt"
   CreateShortCut "$SMPROGRAMS\BeamMMO\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
   CreateShortCut "$DESKTOP\BeamMMO.lnk" "$INSTDIR\BeamMMO.cmd" "" "$INSTDIR\beam-p2p-agent.exe" 0
@@ -55,14 +52,11 @@ SectionEnd
 
 Section "Uninstall"
   Delete "$INSTDIR\beam-p2p-agent.exe"
-  Delete "$INSTDIR\BeamMP-Launcher.exe"
   Delete "$INSTDIR\BeamMMO.cmd"
-  Delete "$INSTDIR\beammp.zip"
   Delete "$INSTDIR\README.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\LICENSES"
   Delete "$SMPROGRAMS\BeamMMO\BeamMMO.lnk"
-  Delete "$SMPROGRAMS\BeamMMO\BeamMP Launcher.lnk"
   Delete "$SMPROGRAMS\BeamMMO\README.lnk"
   Delete "$SMPROGRAMS\BeamMMO\Uninstall.lnk"
   RMDir "$SMPROGRAMS\BeamMMO"
