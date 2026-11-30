@@ -1284,8 +1284,10 @@ impl Agent {
                     let msg = AppMsg::Delete { vid }.encode();
                     self.node.broadcast_app(msg, Tier::LowFreq, true);
                 }
-                self.local_spawns.clear();
-                self.local_positions.clear();
+                // Keep the local world across a launcher reconnect. The native
+                // client reconnects without necessarily resending its spawn,
+                // and dropping it here makes the agent look disconnected even
+                // though game packets are still flowing.
                 let name = beam::sanitize_name(&self.cfg.name);
                 let left = AppMsg::Left {
                     target: self.node.local_id(),
@@ -1317,6 +1319,8 @@ impl Agent {
         if let Some(map) = text.strip_prefix("BMMap:") {
             let map = map.trim();
             if !map.is_empty() && map.len() <= 200 && self.cfg.map != map {
+                let old_name = self.cfg.map_name();
+                let old_key = self.cfg.server_key();
                 self.cfg.map = map.to_string();
                 if let Err(error) = self.cfg.save() {
                     web::push_log(&self.logs, format!("could not save live map: {error}"));
@@ -1324,15 +1328,24 @@ impl Agent {
                 if let Ok(mut dashboard) = self.dashboard.lock() {
                     dashboard.map = map.to_string();
                 }
-                web::push_log(
-                    &self.logs,
-                    format!(
-                        "live game map: {map}; switching to swarm {}",
-                        self.cfg.server_key()
-                    ),
-                );
-                // Recreate the P2P session under <map>_<key>.
-                self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
+                let new_name = self.cfg.map_name();
+                if new_name != old_name {
+                    web::push_log(
+                        &self.logs,
+                        format!(
+                            "live game map: {map}; switching {} -> {}",
+                            old_key,
+                            self.cfg.server_key()
+                        ),
+                    );
+                    // Recreate the P2P session only when the map name (and thus
+                    // the swarm key) actually changes. A path change from
+                    // info.json to main.level.json stays in the same swarm and
+                    // must not drop the local vehicle spawn.
+                    self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
+                } else {
+                    web::push_log(&self.logs, format!("live game map: {map}"));
+                }
             }
         }
         match text.as_bytes()[0] {
@@ -2722,6 +2735,11 @@ fn beamng_is_running() -> bool {
                 };
                 let argv0 = String::from_utf8_lossy(argv0);
                 if !argv0.ends_with("BeamNG.drive.x64") {
+                    continue;
+                }
+                // A crashed game can linger as a zombie; it has no window and
+                // must not block a fresh launch.
+                if !entry.path().join("exe").exists() {
                     continue;
                 }
                 let mut renderer = false;

@@ -75,23 +75,13 @@ impl Default for HubConfig {
 
 impl HubConfig {
     pub fn map_name(&self) -> String {
-        let map = self
-            .map
-            .trim()
+        let map = self.map.trim();
+        let name = map
             .strip_prefix("/levels/")
-            .unwrap_or(self.map.trim())
-            .strip_suffix("/info.json")
-            .unwrap_or_else(|| {
-                self.map
-                    .trim()
-                    .strip_prefix("/levels/")
-                    .unwrap_or(self.map.trim())
-            });
-        if map.is_empty() {
-            "map".to_string()
-        } else {
-            map.to_string()
-        }
+            .and_then(|rest| rest.split('/').next())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("map");
+        name.to_string()
     }
 
     pub fn server_key(&self) -> String {
