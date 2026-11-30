@@ -786,6 +786,7 @@ impl Agent {
         let start = Instant::now();
         let mut next_status = 10_000u64;
         let mut next_dashboard = 0u64;
+        let mut next_stats = 0u64;
         self.refresh_dashboard();
         loop {
             thread::sleep(Duration::from_millis(20));
@@ -816,6 +817,13 @@ impl Agent {
             if self.cache_path.is_some() && self.now.saturating_sub(self.last_cache_save) >= 5_000 {
                 self.last_cache_save = self.now;
                 self.save_peer_cache();
+            }
+
+            if self.now >= next_stats {
+                next_stats = self.now + 1_000;
+                if self.connection.is_some() {
+                    self.send_local_stats();
+                }
             }
 
             if self.now >= next_dashboard {
@@ -2215,6 +2223,34 @@ impl Agent {
     // -----------------------------------------------------------------------
     // Snapshot / publishing
     // -----------------------------------------------------------------------
+
+    fn send_local_stats(&self) {
+        let known_players = self.remotes.len();
+        let tracked_players = self
+            .remotes
+            .values()
+            .filter(|player| player.visible)
+            .count();
+        let rendered_players = self
+            .remotes
+            .values()
+            .filter(|player| player.vehicles.values().any(|vehicle| vehicle.injected))
+            .count();
+        let known_cars = self
+            .remotes
+            .values()
+            .flat_map(|player| player.vehicles.values())
+            .filter(|vehicle| vehicle.car.is_some())
+            .count();
+        let tracked_cars = self.visible_car_count();
+        let rendered_cars = self.rendered_cars();
+        send_game_text(
+            &self.shared,
+            &format!(
+                "BMMStats:{rendered_players},{tracked_players},{known_players},{rendered_cars},{tracked_cars},{known_cars}"
+            ),
+        );
+    }
 
     fn build_snapshot(&self) -> Vec<u8> {
         let mut spawns: Vec<VehicleSpawn> = self

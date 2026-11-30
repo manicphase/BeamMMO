@@ -785,6 +785,34 @@ fn seed_only_relay_supports_two_nat_players() {
 }
 
 #[test]
+fn rendered_tracked_known_stats_are_sent_to_the_game() {
+    let host = spawn_agent("Alice", &["--host"]);
+    let mut alice = MockLauncher::join(host.game_port);
+    alice.spawn_vehicle(host.game_port, 111, [0.0, 0.0, 0.0]);
+
+    let mut frames = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        alice.ping();
+        alice.send_position(host.game_port, 111, [0.0, 0.0, 0.0]);
+        alice.drain(&mut frames, Duration::from_millis(100));
+        if contains(&frames, "BMMStats:") {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "agent did not send BMMStats: {:?}",
+        frames
+            .iter()
+            .rev()
+            .take(8)
+            .map(|f| String::from_utf8_lossy(f).to_string())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn cars_cannot_spawn_inside_local_player() {
     let host = spawn_agent("Alice", &["--host"]);
     let bob_proc = spawn_agent("Bob", &["--seed", &host.p2p_endpoint]);
