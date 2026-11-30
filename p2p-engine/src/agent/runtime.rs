@@ -79,6 +79,7 @@ struct TrafficRelay {
     tcp: TcpStream,
     next_vid: u16,
     ids: HashMap<u64, u16>,
+    owner_name: String,
 }
 
 impl Drop for TrafficRelay {
@@ -171,6 +172,7 @@ impl TrafficRelay {
             tcp,
             next_vid: 1,
             ids: HashMap::new(),
+            owner_name: cfg.name.clone(),
         })
     }
 
