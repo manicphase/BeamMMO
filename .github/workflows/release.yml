@@ -9,37 +9,100 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  linux:
+    runs-on: ubuntu-24.04
     steps:
-      - name: Check out tag
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build agent
+        run: cargo build --release --manifest-path p2p-engine/Cargo.toml --bin beam-p2p-agent
+      - name: Build .deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          STAGE="$(mktemp -d)"
+          mkdir -p "$STAGE/opt/beammo" "$STAGE/usr/bin" "$STAGE/usr/share/applications" "$STAGE/usr/share/doc/beammo" "$STAGE/DEBIAN"
+          cp p2p-engine/target/release/beam-p2p-agent "$STAGE/opt/beammo/"
+          cp packaging/linux/start-agent.sh "$STAGE/opt/beammo/"
+          cp packaging/README.txt "$STAGE/opt/beammo/README.txt"
+          cp packaging/README.txt "$STAGE/usr/share/doc/beammo/README.txt"
+          cp -r packaging/LICENSES "$STAGE/opt/beammo/LICENSES"
+          cp packaging/linux/beammo.desktop "$STAGE/usr/share/applications/"
+          ln -s /opt/beammo/start-agent.sh "$STAGE/usr/bin/beammo"
+          chmod 755 "$STAGE/opt/beammo/beam-p2p-agent" "$STAGE/opt/beammo/start-agent.sh"
+          cp packaging/linux/control "$STAGE/DEBIAN/control"
+          chmod 644 "$STAGE/DEBIAN/control"
+          mkdir -p dist
+          dpkg-deb --build --root-owner-group "$STAGE" "dist/beammo_${VERSION}_amd64.deb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.deb
+          if-no-files-found: error
 
-      - name: Publish GitHub release
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build agent
+        run: cargo build --release --manifest-path p2p-engine/Cargo.toml --bin beam-p2p-agent
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD 'stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'p2p-engine/target/release/beam-p2p-agent.exe' $stage
+          Copy-Item 'packaging/windows/BeamMMO.cmd' $stage
+          Copy-Item 'packaging/README.txt' (Join-Path $stage 'README.txt')
+          Copy-Item 'packaging/LICENSES' (Join-Path $stage 'LICENSES') -Recurse
+          Copy-Item 'packaging/windows/BeamMMO.nsi' $stage
+          Push-Location $stage
+          makensis BeamMMO.nsi
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+          Copy-Item (Join-Path $stage 'BeamMMO-Setup-*.exe') 'dist/'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  release:
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          find artifacts -type f \( -name '*.exe' -o -name '*.deb' \) -print0 \
+            | sort -z | xargs -0 sha256sum > "artifacts/SHA256SUMS-${VERSION}.txt"
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           name: BeamMMO ${{ github.ref_name }}
           body: |
-            BeamMMO ${{ github.ref_name }} — peer-to-peer BeamNG.drive via BeamMP.
+            BeamMMO ${{ github.ref_name }} — standalone native client.
 
-            ## Installers
-            See the assets attached below: the Windows setup `.exe`, the Linux
-            `.deb` (Ubuntu 24.04 / glibc 2.39+), and the SHA-256 checksums.
+            No BeamMP installation or BeamMP Launcher is required. The agent
+            installs the native BeamMMO game client and launches BeamNG directly.
 
-            ## Quick start
-            1. Install and launch BeamMMO. Leave the seed blank to host the
-               default Italy lobby, or enter a host seed to join.
-            2. Launch the included BeamMP Launcher.
-            3. In BeamMP, choose **Direct Connect** and enter
-               `127.0.0.1:30814`.
-            4. Spawn a vehicle.
+            ## Assets
+            - Windows installer `.exe`
+            - Linux `.deb` (Ubuntu 24.04 / glibc 2.39+)
+            - SHA-256 checksums
 
-            The dashboard opens automatically and includes Quick Start, the
-            level-based public session picker, private-key mode, live bandwidth
-            targets, nearest-car render capping with the 50 updates/s auto
-            controller, lag detection and the Launch BeamMP button.
+            Server key format is `<map>_<key>`, defaulting to `public`.
           files: |
-            releases/${{ github.ref_name }}/BeamMMO-Setup-*.exe
-            releases/${{ github.ref_name }}/beammo_*_amd64.deb
-            releases/${{ github.ref_name }}/SHA256SUMS-*.txt
+            artifacts/**/*.exe
+            artifacts/**/*.deb
+            artifacts/SHA256SUMS-*.txt
           fail_on_unmatched_files: true

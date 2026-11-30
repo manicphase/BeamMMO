@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 echo.
-echo  BeamMMO v0.0.4
+echo  BeamMMO v0.0.5_standalone
 echo  ---------------
 echo  Leave the seed blank to HOST the default Italy lobby.
 echo  Or paste a host seed (host:port) to JOIN a friend.

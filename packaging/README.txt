@@ -1,4 +1,4 @@
-BeamMMO v0.0.4
+BeamMMO v0.0.5_standalone
 ==============
 
 BeamMMO runs BeamNG.drive through a peer-to-peer swarm. The installer contains

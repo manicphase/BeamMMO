@@ -1,5 +1,5 @@
 Package: beammo
-Version: 0.0.4
+Version: 0.0.5~standalone
 Section: games
 Priority: optional
 Architecture: amd64
