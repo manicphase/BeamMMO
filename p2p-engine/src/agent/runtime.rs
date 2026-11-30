@@ -117,6 +117,8 @@ struct Agent {
     game_packet_window_ms: u64,
     game_feed_rate: f32,
     game_feed_rate_5s: f32,
+    game_fps: Option<f32>,
+    game_fps_at_ms: u64,
     game_feed_samples: VecDeque<f32>,
     last_render_adjust_ms: u64,
 }
@@ -607,6 +609,8 @@ impl Agent {
             game_packet_window_ms: 0,
             game_feed_rate: 0.0,
             game_feed_rate_5s: 0.0,
+            game_fps: None,
+            game_fps_at_ms: 0,
             game_feed_samples: VecDeque::new(),
             last_render_adjust_ms: 0,
         })
@@ -652,14 +656,35 @@ impl Agent {
             .map(|peer| peer.last_heard_age_s)
             .max()
             .unwrap_or(0);
-        match read_beamng_fps() {
-            Some((fps, age_s)) => {
+        // Prefer the live FPS reported by the game itself. Fall back to the
+        // BeamNG log line when the native client has not sent one recently.
+        if let Some(fps) = self.game_fps {
+            let age_ms = self.now.saturating_sub(self.game_fps_at_ms);
+            if age_ms <= 3_000 {
                 dashboard.fps = Some(fps);
-                dashboard.fps_age_s = age_s;
-            }
-            None => {
-                dashboard.fps = None;
                 dashboard.fps_age_s = 0;
+            } else {
+                match read_beamng_fps() {
+                    Some((fps, age_s)) => {
+                        dashboard.fps = Some(fps);
+                        dashboard.fps_age_s = age_s;
+                    }
+                    None => {
+                        dashboard.fps = None;
+                        dashboard.fps_age_s = 0;
+                    }
+                }
+            }
+        } else {
+            match read_beamng_fps() {
+                Some((fps, age_s)) => {
+                    dashboard.fps = Some(fps);
+                    dashboard.fps_age_s = age_s;
+                }
+                None => {
+                    dashboard.fps = None;
+                    dashboard.fps_age_s = 0;
+                }
             }
         }
         dashboard.beammp_state = if self.connection.is_some() {
@@ -1316,6 +1341,15 @@ impl Agent {
             Ok(s) => s,
             Err(_) => return,
         };
+        if let Some(fps) = text.strip_prefix("BMMFPS:") {
+            if let Ok(fps) = fps.trim().parse::<f32>() {
+                if fps.is_finite() && fps > 0.0 && fps <= 1000.0 {
+                    self.game_fps = Some(fps);
+                    self.game_fps_at_ms = self.now;
+                }
+            }
+            return;
+        }
         if let Some(map) = text.strip_prefix("BMMap:") {
             let map = map.trim();
             if !map.is_empty() && map.len() <= 200 && self.cfg.map != map {
