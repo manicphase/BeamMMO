@@ -2940,9 +2940,12 @@ fn beamng_log_path() -> Option<std::path::PathBuf> {
 fn install_native_mod(user_path: &std::path::Path) -> Result<bool, String> {
     let bytes = include_bytes!("../../assets/beammo-native.zip");
     let mods_dir = user_path.join("mods");
-    let dir = mods_dir.join("multiplayer");
-    let path = dir.join("beammo-native.zip");
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let path = mods_dir.join("beammo-native.zip");
+    std::fs::create_dir_all(&mods_dir).map_err(|error| error.to_string())?;
+    // Older builds used BeamMP's private multiplayer folder, which BeamNG's
+    // Mods manager does not scan. Remove that copy so only the visible root
+    // mod remains.
+    let _ = std::fs::remove_file(mods_dir.join("multiplayer").join("beammo-native.zip"));
     let changed = std::fs::read(&path).map(|old| old != bytes).unwrap_or(true);
     if changed {
         std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
@@ -2975,10 +2978,10 @@ fn activate_native_mod(
     let entry = serde_json::json!({
         "active": true,
         "dateAdded": seconds(std::fs::metadata(zip_path).and_then(|m| m.created())),
-        "dirname": "/mods/multiplayer/",
+        "dirname": "/mods/",
         "filename": "beammo-native.zip",
-        "fullpath": "/mods/multiplayer/beammo-native.zip",
-        "modType": "unknown",
+        "fullpath": "/mods/beammo-native.zip",
+        "modType": "mod",
         "modname": "beammo-native",
         "stat": {
             "accesstime": seconds(metadata.accessed()),
