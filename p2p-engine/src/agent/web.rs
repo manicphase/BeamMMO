@@ -1363,15 +1363,25 @@ function render(d) {
   const peerAge = Number(d.peer_max_age_s || 0);
   let lagValue = 'idle';
   let lagDetail = 'game not in a level';
+  const fpsLive = d.fps !== null && d.fps !== undefined && Number(d.fps_age_s) === 0;
   if (gameConnected && inWorld) {
-    if (feedAge > 1500) { lagValue = 'GAME STALL'; lagDetail = `no game packets for ${feedAge} ms`; }
-    else if (feedRate < 8) { lagValue = 'GAME SLOW'; lagDetail = `${feedRate.toFixed(1)} packets/s (5s avg)`; }
+    if (feedAge > 1500) {
+      if (fpsLive) {
+        lagValue = 'SYNCING';
+        lagDetail = `game is rendering; waiting for vehicle updates (${feedAge} ms)`;
+      } else {
+        lagValue = 'GAME STALL';
+        lagDetail = `no game packets for ${feedAge} ms`;
+      }
+    }
+    else if (feedRate < 8) { lagValue = 'LOW UPDATES'; lagDetail = `${feedRate.toFixed(1)} packets/s (5s avg)`; }
     else if (peerAge > 3) { lagValue = 'PEER LAG'; lagDetail = `oldest peer ${peerAge}s`; }
     else { lagValue = 'OK'; lagDetail = `feed ${feedAge} ms · ${feedRate.toFixed(1)}/s 5s avg · oldest peer ${peerAge}s`; }
   } else if (gameConnected) {
-    lagDetail = `not in a level · oldest peer ${peerAge}s`;
+    lagValue = 'WAITING';
+    lagDetail = `map loaded; no local vehicle yet · oldest peer ${peerAge}s`;
   }
-  const lagClass = lagValue === 'OK' ? 'ok' : (lagValue === 'idle' ? 'no' : 'bad');
+  const lagClass = lagValue === 'OK' ? 'ok' : (['idle','SYNCING','WAITING'].includes(lagValue) ? 'no' : 'bad');
   $('cards').innerHTML = [
     card('Lag', `<span class="${lagClass}">${esc(lagValue)}</span>`, lagDetail),
     card('Peers', st.peers_known, `${st.active} active · ${st.candidates} candidates`),

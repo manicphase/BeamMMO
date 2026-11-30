@@ -1204,8 +1204,24 @@ impl Agent {
             args.push("700".to_string());
         }
         original.clear();
-        let exe =
-            std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("beam-p2p-agent"));
+        // A rebuilt binary replaces the inode while the agent is running:
+        // current_exe() then points at "... (deleted)" and exec fails. Prefer
+        // argv[0] when it resolves to a live file (the rebuilt binary), and
+        // fall back to current_exe only when argv[0] is unusable.
+        let candidate = std::env::args_os()
+            .next()
+            .map(std::path::PathBuf::from)
+            .map(|path| {
+                if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir().unwrap_or_default().join(path)
+                }
+            })
+            .filter(|path| path.is_file());
+        let exe = candidate
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("beam-p2p-agent"));
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
