@@ -1,0 +1,18 @@
+{
+  "domElement": "<beammo-menu></beammo-menu>",
+  "name": "BeamMMO",
+  "types": ["Gameplay"],
+  "css": {
+    "left": "50%",
+    "top": "0px",
+    "width": "520px",
+    "height": "128px"
+  },
+  "description": "BeamMMO standalone P2P lobby and dashboard.",
+  "author": "BeamMMO",
+  "version": "1.0",
+  "directive": "beammoMenu",
+  "category": "Gameplay",
+  "isAuxiliary": false,
+  "interactive": "required"
+}
