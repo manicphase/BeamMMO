@@ -200,6 +200,10 @@ impl TrafficRelay {
                             .cloned()
                             .unwrap_or(serde_json::json!("simple_traffic")),
                     );
+                    obj.insert(
+                        "ai_owned_by".into(),
+                        serde_json::json!(format!("AI_owned_by_{}_{:02}", self.owner_name, vid)),
+                    );
                 }
                 let msg = format!("Os:0:{}", c);
                 ai_write_frame(&mut self.tcp, msg.as_bytes())?;
