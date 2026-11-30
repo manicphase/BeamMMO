@@ -803,7 +803,7 @@ fn handle_client(
                     &mut stream,
                     "409 Conflict",
                     "application/json; charset=utf-8",
-                    br#"{"error":"BeamMP Launcher not found; set --beammp-launcher"}"#,
+                    br#"{"error":"BeamNG not found; set --beammp-launcher"}"#,
                     head_only,
                 );
             }
@@ -1011,8 +1011,8 @@ a{color:var(--blue)}
   <section class="panel quickstart" id="quickstart">
     <h2>Quick start</h2>
     <div class="quicksteps">
-      <div class="qstep"><span class="num">1</span><div><div class="k">Launch BeamNG</div><div>Start BeamMP and let it open BeamNG.drive. <button id="launchBeamMpBtn" class="mini" onclick="launchBeamMp()">Launch BeamNG</button> <span id="beammpState" class="sub"></span></div></div></div>
-      <div class="qstep"><span class="num">2</span><div><div class="k">Connect</div><div>In BeamMP choose <b>Direct Connect</b> and enter <code id="quickConnect">127.0.0.1:30814</code> <button class="mini" onclick="copyQuickConnect()">Copy</button></div></div></div>
+      <div class="qstep"><span class="num">1</span><div><div class="k">Launch BeamNG</div><div>Start BeamNG.drive with the BeamMMO client. <button id="launchBeamMpBtn" class="mini" onclick="launchBeamMp()">Launch BeamNG</button> <span id="beammpState" class="sub"></span></div></div></div>
+      <div class="qstep"><span class="num">2</span><div><div class="k">Connect</div><div>BeamMMO connects automatically; if needed use <b>Direct Connect</b> with <code id="quickConnect">127.0.0.1:30814</code> <button class="mini" onclick="copyQuickConnect()">Copy</button></div></div></div>
       <div class="qstep"><span class="num">3</span><div><div class="k">Spawn</div><div>Pick a vehicle. The local vehicle count should become <b>1</b>.</div></div></div>
       <div class="qstep"><span class="num">4</span><div><div class="k">Invite</div><div>Share the seed <code id="quickSeed">…</code> and key <code id="quickKey">…</code>, or send the guest package. <button class="mini" onclick="copyQuickInvite()">Copy command</button></div></div></div>
     </div>
@@ -1151,15 +1151,15 @@ function copyQuickInvite() { copyText($('quickInvite').textContent, 'invite comm
 async function launchBeamMp() {
   const button = $('launchBeamMpBtn');
   button.disabled = true;
-  $('quickMsg').textContent = 'Launching BeamMP…';
+  $('quickMsg').textContent = 'Launching BeamNG…';
   try {
     const response = await fetch('/api/launch/beammp', {method: 'POST'});
     if (!response.ok) throw new Error(await response.text());
-    $('quickMsg').textContent = 'BeamMP launch requested.';
+    $('quickMsg').textContent = 'BeamNG launch requested.';
     setTimeout(refresh, 1200);
   } catch (error) {
     button.disabled = false;
-    $('quickMsg').textContent = 'Could not launch BeamMP: ' + error.message;
+    $('quickMsg').textContent = 'Could not launch BeamNG: ' + error.message;
   }
 }
 
@@ -1378,7 +1378,7 @@ function render(d) {
   const launcherState = d.beammp_state || 'not found';
   const launcherBusy = ['launched','running','game connected'].includes(launcherState);
   $('launchBeamMpBtn').disabled = !launcherPath || launcherBusy;
-  $('launchBeamMpBtn').title = launcherPath || 'BeamMP Launcher not found; set --beammp-launcher';
+  $('launchBeamMpBtn').title = launcherPath || 'BeamNG not found; set --beammp-launcher';
   $('beammpState').textContent = launcherState;
   $('bootAddr').value = boot.seed || '';
   $('bootAddr').placeholder = boot.private ? 'private via hub' : 'not available';
