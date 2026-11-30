@@ -1067,6 +1067,15 @@ impl Agent {
     }
 
     fn poll_beammp(&mut self) {
+        // BeamNG may have been closed by Steam, the OS, or the user. The agent
+        // does not always own a child handle (for example after an agent
+        // restart), so detect the process globally too.
+        if matches!(self.beammp_state.as_str(), "running" | "launched") && !beamng_is_running() {
+            self.beammp_proc = None;
+            self.beammp_state = "not running".to_string();
+            self.log("BeamNG closed; agent is no longer attached to a game");
+            return;
+        }
         let outcome = match self.beammp_proc.as_mut() {
             Some(child) => child.try_wait(),
             None => return,
