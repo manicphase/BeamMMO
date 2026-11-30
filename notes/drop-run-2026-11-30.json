@@ -1,0 +1,222 @@
+{
+  "created": "2026-11-30T21:44:56Z",
+  "count": 24,
+  "cars": [
+    {
+      "name": "Drop01",
+      "model": "etk800",
+      "position": [
+        597.69,
+        426.98,
+        173.82
+      ]
+    },
+    {
+      "name": "Drop02",
+      "model": "sunburst2",
+      "position": [
+        641.56,
+        401.28,
+        171.52
+      ]
+    },
+    {
+      "name": "Drop03",
+      "model": "pickup",
+      "position": [
+        701.01,
+        355.9,
+        171.38
+      ]
+    },
+    {
+      "name": "Drop04",
+      "model": "van",
+      "position": [
+        710.81,
+        303.99,
+        173.58
+      ]
+    },
+    {
+      "name": "Drop05",
+      "model": "van",
+      "position": [
+        709.78,
+        258.41,
+        176.13
+      ]
+    },
+    {
+      "name": "Drop06",
+      "model": "miramar",
+      "position": [
+        674.43,
+        210.87,
+        178.9
+      ]
+    },
+    {
+      "name": "Drop07",
+      "model": "etk800",
+      "position": [
+        646.43,
+        175.96,
+        179.75
+      ]
+    },
+    {
+      "name": "Drop08",
+      "model": "autobello",
+      "position": [
+        608.99,
+        148.31,
+        182.08
+      ]
+    },
+    {
+      "name": "Drop09",
+      "model": "van",
+      "position": [
+        577.64,
+        142.34,
+        184.31
+      ]
+    },
+    {
+      "name": "Drop10",
+      "model": "sunburst2",
+      "position": [
+        543.11,
+        127.21,
+        187.2
+      ]
+    },
+    {
+      "name": "Drop11",
+      "model": "sunburst2",
+      "position": [
+        517.27,
+        83.19,
+        188.51
+      ]
+    },
+    {
+      "name": "Drop12",
+      "model": "pessima",
+      "position": [
+        484.25,
+        38.36,
+        186.54
+      ]
+    },
+    {
+      "name": "Drop13",
+      "model": "sunburst2",
+      "position": [
+        443.45,
+        -50.09,
+        183.24
+      ]
+    },
+    {
+      "name": "Drop14",
+      "model": "pickup",
+      "position": [
+        406.51,
+        -97.7,
+        185.52
+      ]
+    },
+    {
+      "name": "Drop15",
+      "model": "autobello",
+      "position": [
+        363.3,
+        -155.07,
+        184.93
+      ]
+    },
+    {
+      "name": "Drop16",
+      "model": "van",
+      "position": [
+        342.43,
+        -190.68,
+        184.7
+      ]
+    },
+    {
+      "name": "Drop17",
+      "model": "pickup",
+      "position": [
+        309.94,
+        -209.85,
+        184.77
+      ]
+    },
+    {
+      "name": "Drop18",
+      "model": "miramar",
+      "position": [
+        294.84,
+        -241.1,
+        185.27
+      ]
+    },
+    {
+      "name": "Drop19",
+      "model": "pessima",
+      "position": [
+        291.44,
+        -234.66,
+        185.54
+      ]
+    },
+    {
+      "name": "Drop20",
+      "model": "pickup",
+      "position": [
+        285.65,
+        -252.31,
+        185.81
+      ]
+    },
+    {
+      "name": "Drop21",
+      "model": "autobello",
+      "position": [
+        276.38,
+        -249.6,
+        186.8
+      ]
+    },
+    {
+      "name": "Drop22",
+      "model": "sunburst2",
+      "position": [
+        278.22,
+        -267.59,
+        187.14
+      ]
+    },
+    {
+      "name": "Drop23",
+      "model": "etk800",
+      "position": [
+        277.78,
+        -271.97,
+        187.6
+      ]
+    },
+    {
+      "name": "Drop24",
+      "model": "autobello",
+      "position": [
+        271.31,
+        -281.47,
+        188.31
+      ]
+    }
+  ]
+}

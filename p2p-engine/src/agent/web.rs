@@ -1304,7 +1304,12 @@ async function applyPorts() {
 }
 
 function renderBandwidth(d) {
-  // Bandwidth totals are shown in the status cards below.
+  if (!bwDirty && document.activeElement !== $('upBps')) $('upBps').value = Math.round(Number(d.upload_bps || 0) / 1024);
+  if (!bwDirty && document.activeElement !== $('downBps')) $('downBps').value = Math.round(Number(d.download_bps || 0) / 1024);
+  $('autoRender').checked = !!d.auto_render;
+  if (!renderDirty && document.activeElement !== $('renderTarget')) $('renderTarget').value = Number(d.render_target_ups || 50);
+  if (!renderDirty && document.activeElement !== $('maxCars')) $('maxCars').value = Number(d.max_render_cars || 0);
+  $('renderedCars').textContent = 'rendered: ' + Number(d.rendered_cars || 0);
 }
 
 function render(d) {
