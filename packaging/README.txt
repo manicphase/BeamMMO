@@ -35,6 +35,13 @@ The default public lobby is Italy, key "italy". Use the dashboard's
 level's own name as their key. Tick "Use a different key for a private
 session" for a custom, private-by-key session.
 
+Player name
+-----------
+The dashboard's Session panel has a Player name field. It is saved with the
+config and restarts the agent so the new P2P identity and in-game roster name
+are used. This is the multiplayer display name; it is not the BeamNG profile
+name or a BeamMP account.
+
 Server key
 ----------
 The public swarm key is `<map>_<key>`; the key defaults to `public`.

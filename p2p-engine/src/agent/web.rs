@@ -27,6 +27,7 @@ pub enum DashboardAction {
     OpenInternet,
     SetBandwidth { upload_bps: u32, download_bps: u32 },
     SwitchSession { key: String, map: String },
+    SetName(String),
     SetNetworkPorts { p2p_port: u16, p2p_udp_port: u16 },
     LaunchBeamMp,
     SetMaxRenderCars(u32),
@@ -657,6 +658,30 @@ fn handle_client(
                 head_only,
             )
         }
+        ("POST", "/api/name") => {
+            let name = json_string(&body, "name")
+                .map(|value| crate::agent::beam::sanitize_name(&value))
+                .unwrap_or_default();
+            if name.is_empty() || name.len() > 32 {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"expected name (1-32 chars)"}"#,
+                    head_only,
+                );
+            }
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::SetName(name));
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
         ("POST", "/api/network") => {
             let tcp = json_u64(&body, "tcp_port")
                 .or_else(|| json_u64(&body, "p2p_port"))
@@ -984,6 +1009,12 @@ a{color:var(--blue)}
       <span id="publicKey" class="sub"></span>
     </div>
     <div class="row">
+      <span class="k">Player name</span>
+      <input id="playerName" placeholder="Player" oninput="nameDirty=true">
+      <button onclick="applyName()">Save name</button>
+      <span id="nameMsg" class="sub"></span>
+    </div>
+    <div class="row">
       <span class="k">Server key</span>
       <input id="serverKey" placeholder="public" oninput="updateSessionLabels()">
       <button id="sessionApply" onclick="applySession()">Switch session</button>
@@ -1073,6 +1104,7 @@ const LEVELS = [
 ];
 let sessionInitialized = false;
 let portsDirty = false;
+let nameDirty = false;
 let bwDirty = false;
 let renderDirty = false;
 
@@ -1117,6 +1149,7 @@ function initSession(d) {
   }
   $('serverKey').value = d.key || 'public';
   updateSessionLabels();
+  if (!nameDirty && document.activeElement !== $('playerName')) $('playerName').value = d.name || 'Player';
 }
 
 function levelChanged() {
@@ -1127,6 +1160,25 @@ function updateSessionLabels() {
   const level = $('levelSelect').value || 'italy';
   const key = $('serverKey').value.trim() || 'public';
   $('publicKey').textContent = 'Swarm key: ' + level + '_' + key;
+}
+
+function renderName(d) {
+  if (!nameDirty && document.activeElement !== $('playerName')) $('playerName').value = d.name || 'Player';
+}
+
+async function applyName() {
+  const name = ($('playerName').value || '').trim();
+  if (!name || name.length > 32) { $('nameMsg').textContent = 'Enter a name (1-32 chars).'; return; }
+  $('nameMsg').textContent = 'Saving and restarting…';
+  try {
+    const response = await fetch('/api/name', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name})});
+    if (!response.ok) throw new Error(await response.text());
+    nameDirty = false;
+    $('nameMsg').textContent = 'Saved. Agent restarting; reconnect…';
+    setTimeout(() => location.reload(), 4000);
+  } catch (error) {
+    $('nameMsg').textContent = 'Could not save: ' + error.message;
+  }
 }
 
 async function applySession() {
@@ -1223,6 +1275,7 @@ function render(d) {
   if (!sessionInitialized && d.map) { initSession(d); sessionInitialized = true; }
   renderBandwidth(d);
   renderPorts(d);
+  renderName(d);
   $('mode').textContent = d.mode;
   $('uptime').textContent = 'up ' + fmtDur(d.uptime_ms);
   const st = d.stats;

@@ -91,6 +91,7 @@ pub struct AgentConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedConfig {
+    pub name: String,
     pub key: String,
     pub map: String,
     pub p2p_port: u16,
@@ -106,6 +107,7 @@ impl Default for SavedConfig {
     fn default() -> Self {
         let cfg = AgentConfig::default();
         Self {
+            name: cfg.name,
             key: cfg.key,
             map: cfg.map,
             p2p_port: cfg.p2p_port,
@@ -175,6 +177,9 @@ impl SavedConfig {
     }
 
     pub fn apply_to(&self, cfg: &mut AgentConfig) {
+        if !self.name.trim().is_empty() {
+            cfg.name = self.name.clone();
+        }
         cfg.key = self.key.clone();
         cfg.map = self.map.clone();
         cfg.p2p_port = self.p2p_port;
@@ -188,6 +193,7 @@ impl SavedConfig {
 
     pub fn from_cfg(cfg: &AgentConfig) -> Self {
         Self {
+            name: cfg.name.clone(),
             key: cfg.key.clone(),
             map: cfg.map.clone(),
             p2p_port: cfg.p2p_port,

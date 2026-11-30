@@ -969,6 +969,14 @@ impl Agent {
                     ));
                     self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
                 }
+                web::DashboardAction::SetName(name) => {
+                    self.cfg.name = name.clone();
+                    if let Err(error) = self.cfg.save() {
+                        self.log(format!("could not save config: {error}"));
+                    }
+                    self.log(format!("player name: {name}; restarting"));
+                    self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
+                }
                 web::DashboardAction::LaunchBeamMp => {
                     self.launch_beammp();
                 }
@@ -1073,7 +1081,8 @@ impl Agent {
             let arg = &original[i];
             let skip = matches!(
                 arg.as_str(),
-                "--key"
+                "--name"
+                    | "--key"
                     | "--map"
                     | "--p2p-port"
                     | "--p2p-udp-port"
@@ -1103,6 +1112,8 @@ impl Agent {
             args.push(arg.clone());
             i += 1;
         }
+        args.push("--name".to_string());
+        args.push(self.cfg.name.clone());
         args.push("--key".to_string());
         args.push(key.to_string());
         args.push("--map".to_string());
