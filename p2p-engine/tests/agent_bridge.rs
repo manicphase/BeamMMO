@@ -784,6 +784,60 @@ fn seed_only_relay_supports_two_nat_players() {
     );
 }
 
+#[test]
+fn cars_cannot_spawn_inside_local_player() {
+    let host = spawn_agent("Alice", &["--host"]);
+    let bob_proc = spawn_agent("Bob", &["--seed", &host.p2p_endpoint]);
+
+    let mut alice = MockLauncher::join(host.game_port);
+    alice.spawn_vehicle(host.game_port, 111, [0.0, 0.0, 0.0]);
+    let mut bob = MockLauncher::join(bob_proc.game_port);
+    bob.spawn_vehicle(bob_proc.game_port, 222, [1.0, 0.0, 0.0]);
+
+    let mut frames = Vec::new();
+    let near_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < near_deadline {
+        alice.ping();
+        bob.ping();
+        alice.send_position(host.game_port, 111, [0.0, 0.0, 0.0]);
+        bob.send_position(bob_proc.game_port, 222, [1.0, 0.0, 0.0]);
+        alice.drain(&mut frames, Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !contains(&frames, "-222:"),
+        "car within the 5 m exclusion zone must not spawn: {:?}",
+        frames
+            .iter()
+            .rev()
+            .take(8)
+            .map(|f| String::from_utf8_lossy(f).to_string())
+            .collect::<Vec<_>>()
+    );
+
+    let away_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < away_deadline {
+        alice.ping();
+        bob.ping();
+        alice.send_position(host.game_port, 111, [0.0, 0.0, 0.0]);
+        bob.send_position(bob_proc.game_port, 222, [20.0, 0.0, 0.0]);
+        alice.drain(&mut frames, Duration::from_millis(100));
+        if contains(&frames, "-222:") {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "car outside the 5 m exclusion zone did not spawn: {:?}",
+        frames
+            .iter()
+            .rev()
+            .take(8)
+            .map(|f| String::from_utf8_lossy(f).to_string())
+            .collect::<Vec<_>>()
+    );
+}
+
 /// The launcher/game can leave and reconnect without restarting the agent.
 #[test]
 fn launcher_can_reconnect_to_the_same_agent() {

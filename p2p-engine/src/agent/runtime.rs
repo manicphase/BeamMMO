@@ -29,6 +29,8 @@ use crate::protocol::PeerDescriptor;
 use crate::transport::{TcpTransport, UdpTransport};
 
 const LOCAL_PID: u8 = 0;
+/// Do not inject a new remote car within this distance of the local player.
+const SPAWN_EXCLUSION_M: f32 = 5.0;
 static MAGIC_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn run(cfg: AgentConfig) -> Result<(), String> {
@@ -1906,6 +1908,19 @@ impl Agent {
             if self.max_render_cars > 0 && self.rendered_cars() >= self.max_render_cars as usize {
                 return;
             }
+            if !self.local_positions.is_empty() {
+                let local_position = self.node.position();
+                let too_close = self
+                    .remotes
+                    .get(&owner)
+                    .and_then(|player| player.vehicles.get(&vid))
+                    .and_then(|vehicle| self.remote_vehicle_distance(vehicle, local_position))
+                    .map(|distance| distance < SPAWN_EXCLUSION_M)
+                    .unwrap_or(false);
+                if too_close {
+                    return;
+                }
+            }
             send_game_text(
                 &self.shared,
                 &beam::format_spawn(pid, &role, &name, vid, &car),
@@ -2100,9 +2115,16 @@ impl Agent {
                 // cars spread across the map; the peer radius alone would treat
                 // all of them as if they were at the player's single position.
                 let distance = match self.remote_vehicle_distance(vehicle, local_position) {
-                    Some(distance) if distance <= gossip => distance,
+                    Some(distance)
+                        if distance <= gossip
+                            && (distance >= SPAWN_EXCLUSION_M || vehicle.injected) =>
+                    {
+                        distance
+                    }
                     // Missing, non-finite or out-of-radius data is never
-                    // registered at [0,0,0] or at the peer's position.
+                    // registered at [0,0,0] or at the peer's position. New
+                    // cars inside the exclusion zone are held back; an
+                    // already-present car is not removed from under us.
                     _ => continue,
                 };
                 candidates.push((distance, *owner, *vid, player.pid));
