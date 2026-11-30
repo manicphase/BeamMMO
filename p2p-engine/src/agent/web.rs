@@ -238,9 +238,10 @@ impl Dashboard {
             escape_json(&self.beammp_state)
         ));
         out.push_str(&format!(
-            "\"max_render_cars\":{},\"rendered_cars\":{},\"auto_render\":{},\"render_target_ups\":{},\"render_target_fps\":{},\"simplify_remote_vehicles\":{},",
+            "\"max_render_cars\":{},\"rendered_cars\":{},\"auto_render\":{},\"render_target_ups\":{},\"render_target_fps\":{},\"traffic_cars\":{},\"traffic_record_path\":\"{}\",\"simplify_remote_vehicles\":{},",
             self.max_render_cars, self.rendered_cars, self.auto_render, self.render_target_ups,
-            self.render_target_fps, self.simplify_remote_vehicles
+            self.render_target_fps, self.traffic_cars,
+            escape_json(&self.traffic_record_path), self.simplify_remote_vehicles
         ));
         match self.fps {
             Some(fps) => out.push_str(&format!(
@@ -1396,6 +1397,7 @@ function render(d) {
     card('Relayed', st.relayed, 'via seed'),
     card('UDP fast paths', st.fast_paths, `<span class="blue">${st.fast_messages_sent}</span> datagrams`),
     card('FPS', d.fps ? Number(d.fps).toFixed(1) : '—', d.fps ? (Number(d.fps_age_s)>0 ? `last log ${d.fps_age_s}s ago` : 'live') : 'not detected'),
+    card('AI traffic', Number(d.traffic_cars || 0), d.traffic_record_path ? 'recording' : 'not recording'),
     card('Upload target', fmtBytes(d.upload_bps)+'/s', 'one third per radius'),
     card('Download target', fmtBytes(d.download_bps)+'/s', 'one third per radius'),
     card('Uplink', fmtPct(st.last_utilisation), `${fmtBytes(st.bytes_sent)} sent`),

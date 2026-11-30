@@ -5,7 +5,7 @@
 //! translates the game's local player/vehicle ids into P2P application messages
 //! exchanged with other agents.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
@@ -176,6 +176,23 @@ impl TrafficRelay {
         })
     }
 
+    fn push_local_car(&mut self, vid: u16, car: &str) -> Result<(), String> {
+        let value: serde_json::Value = serde_json::from_str(car).map_err(|e| e.to_string())?;
+        self.ids.insert(vid as u64, vid);
+        let frame = serde_json::json!([{
+            "id": vid,
+            "model": value.get("jbm").cloned().unwrap_or(serde_json::json!("simple_traffic")),
+            "pos": value.get("pos").cloned().unwrap_or(serde_json::json!([0,0,0])),
+            "rot": value.get("rot").cloned().unwrap_or(serde_json::json!([0,0,1,0])),
+            "vcf": value.get("vcf").cloned().unwrap_or(serde_json::json!({})),
+        }]);
+        self.push(&frame)
+    }
+
+    fn push_position(&mut self, vid: u16, data: &str) -> Result<(), String> {
+        ai_write_frame(&mut self.tcp, format!("Zp:0-{vid}:{data}").as_bytes())
+    }
+
     fn push(&mut self, frame: &serde_json::Value) -> Result<(), String> {
         let Some(cars) = frame.as_array() else {
             return Ok(());
@@ -303,6 +320,7 @@ struct Agent {
     traffic_count: usize,
     traffic_record_path: String,
     traffic_relay: Option<TrafficRelay>,
+    traffic_vids: HashSet<u16>,
     game_feed_samples: VecDeque<f32>,
     last_render_adjust_ms: u64,
 }
@@ -799,6 +817,7 @@ impl Agent {
             traffic_count: 0,
             traffic_record_path: String::new(),
             traffic_relay: None,
+            traffic_vids: HashSet::new(),
             game_feed_samples: VecDeque::new(),
             last_render_adjust_ms: 0,
         })
@@ -1608,6 +1627,8 @@ impl Agent {
                     // No peer or vehicle from the previous map belongs to the
                     // new swarm. Reset the remote world before reconnecting.
                     self.traffic_relay = None;
+                    self.traffic_vids.clear();
+                    self.traffic_count = 0;
                     self.remotes.clear();
                     self.local_spawns.clear();
                     self.local_positions.clear();
@@ -1686,6 +1707,11 @@ impl Agent {
         if let Some(pos) = beam::extract_pos(&data) {
             self.node.set_position(Vec3::new(pos[0], pos[1], pos[2]));
         }
+        if self.traffic_vids.contains(&vid) {
+            if let Some(relay) = self.traffic_relay.as_mut() {
+                let _ = relay.push_position(vid, &data);
+            }
+        }
         self.local_positions.insert(vid, data);
         self.publish_positions();
     }
@@ -1715,7 +1741,17 @@ impl Agent {
                 if self.cfg.verbose {
                     println!("[game] local spawn vid={vid}");
                 }
+                let first_local = self.local_spawns.is_empty();
                 self.local_spawns.insert(vid, car.clone());
+                if self.cfg.host && !first_local {
+                    self.traffic_vids.insert(vid);
+                    self.traffic_count = self.traffic_vids.len();
+                    if let Some(relay) = self.traffic_relay.as_mut() {
+                        if let Err(error) = relay.push_local_car(vid, &car) {
+                            self.log(format!("AI traffic relay: {error}"));
+                        }
+                    }
+                }
 
                 // Echo the spawn back so the local client registers the vehicle
                 // under its server id (pid-vid).
