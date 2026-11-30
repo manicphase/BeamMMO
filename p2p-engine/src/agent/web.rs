@@ -118,6 +118,7 @@ pub struct Dashboard {
     pub mode: String,
     pub peer_id: String,
     pub session: String,
+    pub server_key: String,
     pub key: String,
     pub map: String,
     pub game_port: u16,
@@ -190,6 +191,10 @@ impl Dashboard {
         out.push_str(&format!("\"mode\":\"{}\",", escape_json(&self.mode)));
         out.push_str(&format!("\"peer_id\":\"{}\",", escape_json(&self.peer_id)));
         out.push_str(&format!("\"session\":\"{}\",", escape_json(&self.session)));
+        out.push_str(&format!(
+            "\"server_key\":\"{}\",",
+            escape_json(&self.server_key)
+        ));
         out.push_str(&format!("\"key\":\"{}\",", escape_json(&self.key)));
         out.push_str(&format!("\"map\":\"{}\",", escape_json(&self.map)));
         out.push_str(&format!("\"game_port\":{},", self.game_port));

@@ -630,6 +630,7 @@ impl Agent {
         dashboard.p2p_udp_port = self.fast_udp_port;
         dashboard.config_path = AgentConfig::config_path().display().to_string();
         dashboard.key = self.cfg.key.clone();
+        dashboard.server_key = self.cfg.server_key();
         dashboard.beammp_launcher = self.beammp_launcher.clone();
         dashboard.max_render_cars = self.max_render_cars;
         dashboard.rendered_cars = self.rendered_cars() as u32;
