@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !define APPNAME "BeamMMO"
-!define VERSION "0.0.5_standalone"
+!define VERSION "0.0.6_standalone"
 !define PUBLISHER "manicphase"
 
 Name "${APPNAME} ${VERSION}"
@@ -18,12 +18,12 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_LANGUAGE "English"
 
-VIProductVersion "0.0.5.0"
+VIProductVersion "0.0.6.0"
 VIAddVersionKey /LANG=1033 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=1033 "CompanyName" "${PUBLISHER}"
 VIAddVersionKey /LANG=1033 "FileDescription" "BeamMMO P2P BeamNG installer"
-VIAddVersionKey /LANG=1033 "FileVersion" "0.0.5.0"
+VIAddVersionKey /LANG=1033 "FileVersion" "0.0.6.0"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "AGPL-3.0; see LICENSES"
 
 Section "BeamMMO" SecMain
