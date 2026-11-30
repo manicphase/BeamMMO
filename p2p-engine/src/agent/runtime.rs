@@ -638,6 +638,7 @@ impl Agent {
         dashboard.rendered_cars = self.rendered_cars() as u32;
         dashboard.auto_render = self.cfg.auto_render;
         dashboard.render_target_ups = self.cfg.render_target_ups;
+        dashboard.simplify_remote_vehicles = self.cfg.simplify_remote_vehicles;
         dashboard.game_feed_age_ms = if self.connection.is_some() {
             self.now.saturating_sub(self.last_game_packet_ms)
         } else {
@@ -1004,6 +1005,21 @@ impl Agent {
                         format!("manual render cap: {max_cars} car(s)")
                     });
                 }
+                web::DashboardAction::SetSimplifyRemote(enabled) => {
+                    self.cfg.simplify_remote_vehicles = enabled;
+                    if let Err(error) = self.cfg.save() {
+                        self.log(format!("could not save config: {error}"));
+                    }
+                    send_game_text(
+                        &self.shared,
+                        &format!("BMMConfig:simplify={}", u8::from(enabled)),
+                    );
+                    self.log(if enabled {
+                        "remote vehicles: simplified physics (next spawn)"
+                    } else {
+                        "remote vehicles: full physics (next spawn)"
+                    });
+                }
                 web::DashboardAction::SetRenderAuto {
                     enabled,
                     target_ups,
@@ -1228,6 +1244,13 @@ impl Agent {
                     .map_or(true, |current| connection >= current)
                 {
                     self.connection = Some(connection);
+                    send_game_text(
+                        &self.shared,
+                        &format!(
+                            "BMMConfig:simplify={}",
+                            u8::from(self.cfg.simplify_remote_vehicles)
+                        ),
+                    );
                     println!("[game] launcher connected and authenticated");
                 }
             }

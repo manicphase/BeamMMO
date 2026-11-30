@@ -84,6 +84,8 @@ pub struct AgentConfig {
     pub auto_render: bool,
     /// Target local game-feed updates per second for auto render.
     pub render_target_ups: u32,
+    /// Native client: use BeamNG's simple_traffic models for remote vehicles.
+    pub simplify_remote_vehicles: bool,
 }
 
 /// Settings persisted between runs. Command-line flags still win over these
@@ -101,6 +103,7 @@ pub struct SavedConfig {
     pub max_render_cars: u32,
     pub auto_render: bool,
     pub render_target_ups: u32,
+    pub simplify_remote_vehicles: bool,
 }
 
 impl Default for SavedConfig {
@@ -117,6 +120,7 @@ impl Default for SavedConfig {
             max_render_cars: cfg.max_render_cars,
             auto_render: cfg.auto_render,
             render_target_ups: cfg.render_target_ups,
+            simplify_remote_vehicles: cfg.simplify_remote_vehicles,
         }
     }
 }
@@ -189,6 +193,7 @@ impl SavedConfig {
         cfg.max_render_cars = self.max_render_cars;
         cfg.auto_render = self.auto_render;
         cfg.render_target_ups = self.render_target_ups.max(1);
+        cfg.simplify_remote_vehicles = self.simplify_remote_vehicles;
     }
 
     pub fn from_cfg(cfg: &AgentConfig) -> Self {
@@ -203,6 +208,7 @@ impl SavedConfig {
             max_render_cars: cfg.max_render_cars,
             auto_render: cfg.auto_render,
             render_target_ups: cfg.render_target_ups,
+            simplify_remote_vehicles: cfg.simplify_remote_vehicles,
         }
     }
 }
@@ -267,6 +273,7 @@ impl Default for AgentConfig {
             max_render_cars: 1,
             auto_render: true,
             render_target_ups: 50,
+            simplify_remote_vehicles: true,
         }
     }
 }
@@ -412,6 +419,8 @@ impl AgentConfig {
                 }
                 "--auto-render" => cfg.auto_render = true,
                 "--no-auto-render" => cfg.auto_render = false,
+                "--simplify-remote" => cfg.simplify_remote_vehicles = true,
+                "--no-simplify-remote" => cfg.simplify_remote_vehicles = false,
                 "--render-target-ups" => {
                     cfg.render_target_ups = value("--render-target-ups")?
                         .parse()

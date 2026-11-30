@@ -32,6 +32,7 @@ pub enum DashboardAction {
     LaunchBeamMp,
     SetMaxRenderCars(u32),
     SetRenderAuto { enabled: bool, target_ups: u32 },
+    SetSimplifyRemote(bool),
 }
 
 pub type Actions = Arc<Mutex<VecDeque<DashboardAction>>>;
@@ -135,6 +136,7 @@ pub struct Dashboard {
     pub rendered_cars: u32,
     pub auto_render: bool,
     pub render_target_ups: u32,
+    pub simplify_remote_vehicles: bool,
     pub fps: Option<f32>,
     pub fps_age_s: u64,
     pub game_feed_age_ms: u64,
@@ -220,8 +222,9 @@ impl Dashboard {
             escape_json(&self.beammp_state)
         ));
         out.push_str(&format!(
-            "\"max_render_cars\":{},\"rendered_cars\":{},\"auto_render\":{},\"render_target_ups\":{},",
-            self.max_render_cars, self.rendered_cars, self.auto_render, self.render_target_ups
+            "\"max_render_cars\":{},\"rendered_cars\":{},\"auto_render\":{},\"render_target_ups\":{},\"simplify_remote_vehicles\":{},",
+            self.max_render_cars, self.rendered_cars, self.auto_render, self.render_target_ups,
+            self.simplify_remote_vehicles
         ));
         match self.fps {
             Some(fps) => out.push_str(&format!(
@@ -682,6 +685,21 @@ fn handle_client(
                 head_only,
             )
         }
+        ("POST", "/api/simplify") => {
+            let enabled = std::str::from_utf8(&body)
+                .map(|text| text.replace(' ', "").contains("\"enabled\":true"))
+                .unwrap_or(false);
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::SetSimplifyRemote(enabled));
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
         ("POST", "/api/network") => {
             let tcp = json_u64(&body, "tcp_port")
                 .or_else(|| json_u64(&body, "p2p_port"))
@@ -1075,6 +1093,10 @@ a{color:var(--blue)}
       <span id="maxCarsMsg" class="sub"></span>
       <span id="renderedCars" class="sub"></span>
     </div>
+    <div class="row bwrow">
+      <label><input id="simplifyRemote" type="checkbox" onchange="applySimplify()"> Simplify remote vehicle physics</label>
+      <span id="simplifyMsg" class="sub"></span>
+    </div>
     <div id="bands"></div></section>
   <section class="grid2">
     <div class="panel"><h2>Player roster</h2><div style="overflow:auto"><table id="remotes"></table></div></div>
@@ -1199,6 +1221,23 @@ async function applySession() {
   }
 }
 
+function renderSimplify(d) {
+  $('simplifyRemote').checked = !!d.simplify_remote_vehicles;
+}
+
+async function applySimplify() {
+  const enabled = $('simplifyRemote').checked;
+  $('simplifyMsg').textContent = 'Applying…';
+  try {
+    const response = await fetch('/api/simplify', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled})});
+    if (!response.ok) throw new Error(await response.text());
+    $('simplifyMsg').textContent = enabled ? 'Simple remote physics enabled (next spawn).' : 'Full remote physics enabled (next spawn).';
+    setTimeout(refresh, 400);
+  } catch (error) {
+    $('simplifyMsg').textContent = 'Could not apply: ' + error.message;
+  }
+}
+
 async function applyRenderAuto() {
   const enabled = $('autoRender').checked;
   const target = Math.max(1, Math.min(240, Math.round(Number($('renderTarget').value) || 50)));
@@ -1276,6 +1315,7 @@ function render(d) {
   renderBandwidth(d);
   renderPorts(d);
   renderName(d);
+  renderSimplify(d);
   $('mode').textContent = d.mode;
   $('uptime').textContent = 'up ' + fmtDur(d.uptime_ms);
   const st = d.stats;
