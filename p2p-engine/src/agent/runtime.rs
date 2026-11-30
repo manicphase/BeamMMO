@@ -642,6 +642,7 @@ impl Agent {
         dashboard.rendered_cars = self.rendered_cars() as u32;
         dashboard.auto_render = self.cfg.auto_render;
         dashboard.render_target_ups = self.cfg.render_target_ups;
+        dashboard.render_target_fps = self.cfg.render_target_fps;
         dashboard.simplify_remote_vehicles = self.cfg.simplify_remote_vehicles;
         dashboard.game_feed_age_ms = if self.connection.is_some() {
             self.now.saturating_sub(self.last_game_packet_ms)
@@ -1048,9 +1049,11 @@ impl Agent {
                 web::DashboardAction::SetRenderAuto {
                     enabled,
                     target_ups,
+                    target_fps,
                 } => {
                     self.cfg.auto_render = enabled;
                     self.cfg.render_target_ups = target_ups.max(1);
+                    self.cfg.render_target_fps = target_fps.max(1);
                     self.log(if enabled {
                         format!("auto render enabled: target {target_ups} updates/s")
                     } else {
@@ -2130,9 +2133,13 @@ impl Agent {
             return;
         }
         let target = self.cfg.render_target_ups as f32;
+        let target_fps = self.cfg.render_target_fps as f32;
         let avg = self.game_feed_rate_5s;
+        let fps = self.game_fps.unwrap_or(0.0);
         let low = target * 0.85;
         let high = target * 1.15;
+        let fps_low = target_fps * 0.90;
+        let fps_high = target_fps * 1.05;
         // Grow toward every remote car we know about, not just the cars that
         // currently happen to be inside the radius. The update-rate target and
         // the ten-second cooldown still decide when to stop.
@@ -2144,7 +2151,7 @@ impl Agent {
             .count();
         let active_cap = u32::try_from(total_cars).unwrap_or(u32::MAX).max(1);
         let mut adjusted = None;
-        if avg < low {
+        if avg < low || (fps > 0.0 && fps < fps_low) {
             let next_cap = if self.max_render_cars == 0 {
                 active_cap.saturating_sub(1)
             } else {
@@ -2155,7 +2162,11 @@ impl Agent {
                 self.max_render_cars = next_cap;
                 adjusted = Some(next_cap);
             }
-        } else if avg > high && self.max_render_cars > 0 && self.max_render_cars < active_cap {
+        } else if avg > high
+            && (fps == 0.0 || fps > fps_high)
+            && self.max_render_cars > 0
+            && self.max_render_cars < active_cap
+        {
             let next_cap = self.max_render_cars.saturating_add(1);
             if next_cap >= active_cap {
                 // Use the real active count rather than 0 ("all"); 0 made the
@@ -2170,7 +2181,7 @@ impl Agent {
         if let Some(cap) = adjusted {
             self.last_render_adjust_ms = self.now;
             self.log(format!(
-                "auto render: 5s avg {avg:.1} updates/s, cap {}",
+                "auto render: 5s avg {avg:.1} updates/s, {fps:.1} fps, cap {}",
                 if cap == 0 {
                     "all".to_string()
                 } else {

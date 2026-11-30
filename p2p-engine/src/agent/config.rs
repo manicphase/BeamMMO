@@ -84,6 +84,7 @@ pub struct AgentConfig {
     pub auto_render: bool,
     /// Target local game-feed updates per second for auto render.
     pub render_target_ups: u32,
+    pub render_target_fps: u32,
     /// Native client: use BeamNG's simple_traffic models for remote vehicles.
     pub simplify_remote_vehicles: bool,
 }
@@ -103,6 +104,7 @@ pub struct SavedConfig {
     pub max_render_cars: u32,
     pub auto_render: bool,
     pub render_target_ups: u32,
+    pub render_target_fps: u32,
     pub simplify_remote_vehicles: bool,
 }
 
@@ -120,6 +122,7 @@ impl Default for SavedConfig {
             max_render_cars: cfg.max_render_cars,
             auto_render: cfg.auto_render,
             render_target_ups: cfg.render_target_ups,
+            render_target_fps: cfg.render_target_fps,
             simplify_remote_vehicles: cfg.simplify_remote_vehicles,
         }
     }
@@ -194,6 +197,7 @@ impl SavedConfig {
         cfg.max_render_cars = self.max_render_cars;
         cfg.auto_render = self.auto_render;
         cfg.render_target_ups = self.render_target_ups.max(1);
+        cfg.render_target_fps = self.render_target_fps.max(1);
         cfg.simplify_remote_vehicles = self.simplify_remote_vehicles;
     }
 
@@ -209,6 +213,7 @@ impl SavedConfig {
             max_render_cars: cfg.max_render_cars,
             auto_render: cfg.auto_render,
             render_target_ups: cfg.render_target_ups,
+            render_target_fps: cfg.render_target_fps,
             simplify_remote_vehicles: cfg.simplify_remote_vehicles,
         }
     }
@@ -274,6 +279,7 @@ impl Default for AgentConfig {
             max_render_cars: 1,
             auto_render: true,
             render_target_ups: 50,
+            render_target_fps: 60,
             simplify_remote_vehicles: true,
         }
     }

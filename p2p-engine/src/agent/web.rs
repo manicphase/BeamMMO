@@ -25,13 +25,26 @@ const MAX_LOGS: usize = 250;
 pub enum DashboardAction {
     AddBootstrap(String),
     OpenInternet,
-    SetBandwidth { upload_bps: u32, download_bps: u32 },
-    SwitchSession { key: String, map: String },
+    SetBandwidth {
+        upload_bps: u32,
+        download_bps: u32,
+    },
+    SwitchSession {
+        key: String,
+        map: String,
+    },
     SetName(String),
-    SetNetworkPorts { p2p_port: u16, p2p_udp_port: u16 },
+    SetNetworkPorts {
+        p2p_port: u16,
+        p2p_udp_port: u16,
+    },
     LaunchBeamMp,
     SetMaxRenderCars(u32),
-    SetRenderAuto { enabled: bool, target_ups: u32 },
+    SetRenderAuto {
+        enabled: bool,
+        target_ups: u32,
+        target_fps: u32,
+    },
     SetSimplifyRemote(bool),
 }
 
@@ -136,6 +149,7 @@ pub struct Dashboard {
     pub rendered_cars: u32,
     pub auto_render: bool,
     pub render_target_ups: u32,
+    pub render_target_fps: u32,
     pub simplify_remote_vehicles: bool,
     pub fps: Option<f32>,
     pub fps_age_s: u64,
@@ -222,9 +236,9 @@ impl Dashboard {
             escape_json(&self.beammp_state)
         ));
         out.push_str(&format!(
-            "\"max_render_cars\":{},\"rendered_cars\":{},\"auto_render\":{},\"render_target_ups\":{},\"simplify_remote_vehicles\":{},",
+            "\"max_render_cars\":{},\"rendered_cars\":{},\"auto_render\":{},\"render_target_ups\":{},\"render_target_fps\":{},\"simplify_remote_vehicles\":{},",
             self.max_render_cars, self.rendered_cars, self.auto_render, self.render_target_ups,
-            self.simplify_remote_vehicles
+            self.render_target_fps, self.simplify_remote_vehicles
         ));
         match self.fps {
             Some(fps) => out.push_str(&format!(
@@ -746,12 +760,15 @@ fn handle_client(
             let target = json_u64(&body, "target_ups")
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|value| (1..=240).contains(value));
-            let Some(target) = target else {
+            let target_fps = json_u64(&body, "target_fps")
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|value| (1..=240).contains(value));
+            let (Some(target), Some(target_fps)) = (target, target_fps) else {
                 return respond(
                     &mut stream,
                     "400 Bad Request",
                     "application/json; charset=utf-8",
-                    br#"{"error":"expected target_ups between 1 and 240"}"#,
+                    br#"{"error":"expected target_ups and target_fps between 1 and 240"}"#,
                     head_only,
                 );
             };
@@ -759,6 +776,7 @@ fn handle_client(
                 queue.push_back(DashboardAction::SetRenderAuto {
                     enabled,
                     target_ups: target,
+                    target_fps,
                 });
             }
             respond(
@@ -1088,6 +1106,10 @@ a{color:var(--blue)}
       <span id="autoRenderMsg" class="sub"></span>
     </div>
     <div class="row bwrow">
+      <span class="k">Target framerate</span><input id="renderTargetFps" type="number" min="1" max="240" step="1" style="width:80px" value="60" oninput="renderDirty=true"> FPS
+      <button onclick="applyRenderAuto()">Apply target FPS</button>
+    </div>
+    <div class="row bwrow">
       <span class="k">Max cars to render</span><input id="maxCars" type="number" min="0" max="512" step="1" style="width:90px" oninput="renderDirty=true"> <span class="muted">(0 = all)</span>
       <button onclick="applyMaxCars()">Apply</button>
       <span id="maxCarsMsg" class="sub"></span>
@@ -1235,12 +1257,13 @@ async function applySimplify() {
 async function applyRenderAuto() {
   const enabled = $('autoRender').checked;
   const target = Math.max(1, Math.min(240, Math.round(Number($('renderTarget').value) || 50)));
+  const targetFps = Math.max(1, Math.min(240, Math.round(Number($('renderTargetFps').value) || 60)));
   $('autoRenderMsg').textContent = 'Applying…';
   try {
-    const response = await fetch('/api/render/auto', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled, target_ups: target})});
+    const response = await fetch('/api/render/auto', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled, target_ups: target, target_fps: targetFps})});
     if (!response.ok) throw new Error(await response.text());
     renderDirty = false;
-    $('autoRenderMsg').textContent = enabled ? `Auto target ${target} updates/s.` : 'Auto adjustment off.';
+    $('autoRenderMsg').textContent = enabled ? `Auto target ${target} updates/s · ${targetFps} FPS.` : 'Auto adjustment off.';
     setTimeout(refresh, 400);
   } catch (error) {
     $('autoRenderMsg').textContent = 'Could not apply: ' + error.message;
@@ -1308,6 +1331,7 @@ function renderBandwidth(d) {
   if (!bwDirty && document.activeElement !== $('downBps')) $('downBps').value = Math.round(Number(d.download_bps || 0) / 1024);
   $('autoRender').checked = !!d.auto_render;
   if (!renderDirty && document.activeElement !== $('renderTarget')) $('renderTarget').value = Number(d.render_target_ups || 50);
+  if (!renderDirty && document.activeElement !== $('renderTargetFps')) $('renderTargetFps').value = Number(d.render_target_fps || 60);
   if (!renderDirty && document.activeElement !== $('maxCars')) $('maxCars').value = Number(d.max_render_cars || 0);
   $('renderedCars').textContent = 'rendered: ' + Number(d.rendered_cars || 0);
 }
