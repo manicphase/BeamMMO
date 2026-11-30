@@ -1361,10 +1361,15 @@ function render(d) {
   const feedAge = Number(d.game_feed_age_ms || 0);
   const feedRate = Number(d.game_feed_rate_5s || d.game_feed_rate || 0);
   const peerAge = Number(d.peer_max_age_s || 0);
+  const remoteCount = (d.remotes || []).length;
+  const peerCount = (d.peers || []).length;
   let lagValue = 'idle';
   let lagDetail = 'game not in a level';
   const fpsLive = d.fps !== null && d.fps !== undefined && Number(d.fps_age_s) === 0;
-  if (gameConnected && inWorld) {
+  if (gameConnected && inWorld && remoteCount === 0 && peerCount === 0) {
+    lagValue = 'SOLO';
+    lagDetail = 'single-player / intro: no remote peers to sync';
+  } else if (gameConnected && inWorld) {
     if (feedAge > 1500) {
       if (fpsLive) {
         lagValue = 'SYNCING';
@@ -1381,7 +1386,7 @@ function render(d) {
     lagValue = 'WAITING';
     lagDetail = `map loaded; no local vehicle yet · oldest peer ${peerAge}s`;
   }
-  const lagClass = lagValue === 'OK' ? 'ok' : (['idle','SYNCING','WAITING'].includes(lagValue) ? 'no' : 'bad');
+  const lagClass = lagValue === 'OK' ? 'ok' : (['idle','SYNCING','WAITING','SOLO'].includes(lagValue) ? 'no' : 'bad');
   $('cards').innerHTML = [
     card('Lag', `<span class="${lagClass}">${esc(lagValue)}</span>`, lagDetail),
     card('Peers', st.peers_known, `${st.active} active · ${st.candidates} candidates`),
