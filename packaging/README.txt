@@ -35,6 +35,13 @@ The default public lobby is Italy, key "italy". Use the dashboard's
 level's own name as their key. Tick "Use a different key for a private
 session" for a custom, private-by-key session.
 
+Server key
+----------
+The public swarm key is `<map>_<key>`; the key defaults to `public`.
+Examples: `italy_public`, `gridmap_v2_public`. Change the key in the dashboard's
+Session and server key panel. The native game client reports the loaded map and
+the agent reconnects to the matching swarm automatically.
+
 Network ports and saved config
 -----------------------------
 The dashboard's Network ports panel edits the P2P TCP and UDP ports. Press

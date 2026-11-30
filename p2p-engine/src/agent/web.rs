@@ -118,6 +118,7 @@ pub struct Dashboard {
     pub mode: String,
     pub peer_id: String,
     pub session: String,
+    pub key: String,
     pub map: String,
     pub game_port: u16,
     pub p2p_port: u16,
@@ -189,6 +190,7 @@ impl Dashboard {
         out.push_str(&format!("\"mode\":\"{}\",", escape_json(&self.mode)));
         out.push_str(&format!("\"peer_id\":\"{}\",", escape_json(&self.peer_id)));
         out.push_str(&format!("\"session\":\"{}\",", escape_json(&self.session)));
+        out.push_str(&format!("\"key\":\"{}\",", escape_json(&self.key)));
         out.push_str(&format!("\"map\":\"{}\",", escape_json(&self.map)));
         out.push_str(&format!("\"game_port\":{},", self.game_port));
         out.push_str(&format!(
@@ -970,22 +972,19 @@ a{color:var(--blue)}
     <small class="muted">First Italy load can take a few minutes while BeamNG cooks textures. Change the public level in <a href='#sessionPanel'>Public session by level</a>. <span id="quickMsg"></span></small>
   </section>
   <section class="panel" id="sessionPanel">
-    <h2>Public session by level</h2>
+    <h2>Session and server key</h2>
     <div class="row">
       <span class="k">Level</span>
       <select id="levelSelect" onchange="levelChanged()"></select>
       <span id="publicKey" class="sub"></span>
     </div>
-    <label class="row" style="cursor:pointer">
-      <input type="checkbox" id="privateToggle" onchange="privateChanged()">
-      Use a different key for a private session
-    </label>
     <div class="row">
-      <input id="privateKey" disabled placeholder="private session key" oninput="updateSessionLabels()">
+      <span class="k">Server key</span>
+      <input id="serverKey" placeholder="public" oninput="updateSessionLabels()">
       <button id="sessionApply" onclick="applySession()">Switch session</button>
       <span id="sessionMsg" class="sub"></span>
     </div>
-    <small class="muted">Public sessions use the level's own name as the key. Switching restarts the agent and reconnects BeamMP to the new level.</small>
+    <small class="muted">Swarm key template is <code>&lt;map&gt;_&lt;key&gt;</code>, e.g. <code>italy_public</code>. Changing the level or key restarts the agent and reconnects the native client.</small>
   </section>
   <section class="panel" id="networkPanel">
     <h2>Network ports</h2>
@@ -1106,69 +1105,41 @@ async function launchBeamMp() {
 }
 
 function initSession(d) {
-  const current = levelIdFromMap(d.map) || 'italy';
-  if (!LEVELS.some(([id]) => id === current)) LEVELS.unshift([current, current]);
-  $('levelSelect').innerHTML = LEVELS.map(([id, name]) => `<option value="${esc(id)}">${esc(name)} (${esc(id)})</option>`).join('');
-  $('levelSelect').value = current;
-  const currentKey = (d.bootstrap && d.bootstrap.key) || current;
-  $('privateToggle').checked = currentKey !== current;
-  $('privateKey').value = currentKey;
-  privateChanged();
-}
-
-function levelChanged() {
-  const level = $('levelSelect').value;
-  if (!$('privateToggle').checked) $('privateKey').value = level;
+  const current = (d.map || '').replace('/levels/', '').replace('/info.json', '') || 'italy';
+  const select = $('levelSelect');
+  if (select.value !== current && [...select.options].some(o => o.value === current)) {
+    select.value = current;
+  }
+  $('serverKey').value = d.key || 'public';
   updateSessionLabels();
 }
 
-function privateChanged() {
-  const level = $('levelSelect').value;
-  $('privateKey').disabled = !$('privateToggle').checked;
-  if ($('privateToggle').checked && !$('privateKey').value.trim()) $('privateKey').value = level + '-private';
-  if (!$('privateToggle').checked) $('privateKey').value = level;
+function levelChanged() {
   updateSessionLabels();
 }
 
 function updateSessionLabels() {
-  const level = $('levelSelect').value;
-  if ($('privateToggle').checked) {
-    const key = $('privateKey').value.trim();
-    $('publicKey').textContent = 'Private key: ' + (key || '(enter a key)');
-  } else {
-    $('publicKey').textContent = 'Public key: ' + level;
-  }
+  const level = $('levelSelect').value || 'italy';
+  const key = $('serverKey').value.trim() || 'public';
+  $('publicKey').textContent = 'Swarm key: ' + level + '_' + key;
 }
 
 async function applySession() {
   const level = $('levelSelect').value;
   const map = '/levels/' + level + '/info.json';
-  const isPrivate = $('privateToggle').checked;
-  const key = isPrivate ? $('privateKey').value.trim() : level;
-  if (!key) { $('sessionMsg').textContent = 'Enter a private session key.'; return; }
-  if (isPrivate && key === level && !confirm('That key is the public level key. Continue anyway?')) return;
+  const key = $('serverKey').value.trim() || 'public';
+  if (!level || !key) { $('sessionMsg').textContent = 'Choose a level and enter a key.'; return; }
   $('sessionApply').disabled = true;
-  $('sessionMsg').textContent = 'Switching to ' + level + ' (' + key + ')…';
+  $('sessionMsg').textContent = 'Switching to ' + level + '_' + key + '…';
   try {
     const response = await fetch('/api/session', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, map})});
     if (!response.ok) throw new Error(await response.text());
-    $('sessionMsg').textContent = 'Restarting agent; BeamMP will reconnect to ' + level + '.';
+    $('sessionMsg').textContent = 'Restarting agent; native client will reconnect to ' + level + '_' + key + '.';
     setTimeout(() => location.reload(), 3500);
   } catch (error) {
     $('sessionApply').disabled = false;
     $('sessionMsg').textContent = 'Could not switch: ' + error.message;
   }
-}
-
-function renderBandwidth(d) {
-  const up = $('upBps'), down = $('downBps'), cars = $('maxCars');
-  if (!bwDirty && document.activeElement !== up) up.value = Math.max(1, Math.round(Number(d.upload_bps || 0) / 1024));
-  if (!bwDirty && document.activeElement !== down) down.value = Math.max(1, Math.round(Number(d.download_bps || 0) / 1024));
-  if (!renderDirty && document.activeElement !== cars) cars.value = Number(d.max_render_cars || 0);
-  $('autoRender').checked = !!d.auto_render;
-  if (!renderDirty && document.activeElement !== $('renderTarget')) $('renderTarget').value = Number(d.render_target_ups || 50);
-  cars.disabled = !!d.auto_render;
-  $('renderedCars').textContent = `rendered: ${Number(d.rendered_cars || 0)} car(s)`;
 }
 
 async function applyRenderAuto() {

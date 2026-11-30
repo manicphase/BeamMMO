@@ -214,7 +214,7 @@ impl AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            key: "italy".to_string(),
+            key: "public".to_string(),
             name: "Player".to_string(),
             role: "USER".to_string(),
             map: "/levels/italy/info.json".to_string(),
@@ -291,6 +291,33 @@ impl AgentConfig {
             max_radius: self.max_radius,
         }
         .sanitized()
+    }
+
+    pub fn map_name(&self) -> String {
+        let map = self
+            .map
+            .trim()
+            .strip_prefix("/levels/")
+            .unwrap_or(self.map.trim())
+            .strip_suffix("/info.json")
+            .unwrap_or_else(|| {
+                self.map
+                    .trim()
+                    .strip_prefix("/levels/")
+                    .unwrap_or(self.map.trim())
+            });
+        if map.is_empty() {
+            "map".to_string()
+        } else {
+            map.to_string()
+        }
+    }
+
+    /// The public swarm key: `<map_name>_<key>`, e.g. `italy_public`.
+    pub fn server_key(&self) -> String {
+        let suffix = self.key.trim().trim_matches('_');
+        let suffix = if suffix.is_empty() { "public" } else { suffix };
+        format!("{}_{}", self.map_name(), suffix)
     }
 
     /// Endpoints we may use as NAT relays. The bootstrap seed is a relay by

@@ -170,7 +170,7 @@ impl Agent {
         };
         transport.set_public_endpoint(public_endpoint.clone().into_bytes());
 
-        let full_key = format!("{}|{}", cfg.key, cfg.map);
+        let full_key = cfg.server_key();
         let session = session_id(&full_key);
         let mut node_config = NodeConfig::new(session);
         node_config.upload_radii = cfg.upload_radii();
@@ -629,6 +629,7 @@ impl Agent {
         dashboard.p2p_port = self.p2p_port;
         dashboard.p2p_udp_port = self.fast_udp_port;
         dashboard.config_path = AgentConfig::config_path().display().to_string();
+        dashboard.key = self.cfg.key.clone();
         dashboard.beammp_launcher = self.beammp_launcher.clone();
         dashboard.max_render_cars = self.max_render_cars;
         dashboard.rendered_cars = self.rendered_cars() as u32;
@@ -707,7 +708,7 @@ impl Agent {
             udp,
             seed,
             command,
-            key: self.cfg.key.clone(),
+            key: self.cfg.server_key(),
             map: self.cfg.map.clone(),
             hosting,
             private,
@@ -1255,13 +1256,23 @@ impl Agent {
         };
         if let Some(map) = text.strip_prefix("BMMap:") {
             let map = map.trim();
-            if !map.is_empty() && map.len() <= 200 {
-                if let Ok(mut dashboard) = self.dashboard.lock() {
-                    if dashboard.map != map {
-                        dashboard.map = map.to_string();
-                        web::push_log(&self.logs, format!("live game map: {map}"));
-                    }
+            if !map.is_empty() && map.len() <= 200 && self.cfg.map != map {
+                self.cfg.map = map.to_string();
+                if let Err(error) = self.cfg.save() {
+                    web::push_log(&self.logs, format!("could not save live map: {error}"));
                 }
+                if let Ok(mut dashboard) = self.dashboard.lock() {
+                    dashboard.map = map.to_string();
+                }
+                web::push_log(
+                    &self.logs,
+                    format!(
+                        "live game map: {map}; switching to swarm {}",
+                        self.cfg.server_key()
+                    ),
+                );
+                // Recreate the P2P session under <map>_<key>.
+                self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
             }
         }
         match text.as_bytes()[0] {

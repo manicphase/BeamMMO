@@ -50,7 +50,7 @@ pub struct HubConfig {
 impl Default for HubConfig {
     fn default() -> Self {
         Self {
-            key: "italy".to_string(),
+            key: "public".to_string(),
             map: "/levels/italy/info.json".to_string(),
             name: "BeamMMO Hub".to_string(),
             p2p_bind: "0.0.0.0".to_string(),
@@ -74,6 +74,32 @@ impl Default for HubConfig {
 }
 
 impl HubConfig {
+    pub fn map_name(&self) -> String {
+        let map = self
+            .map
+            .trim()
+            .strip_prefix("/levels/")
+            .unwrap_or(self.map.trim())
+            .strip_suffix("/info.json")
+            .unwrap_or_else(|| {
+                self.map
+                    .trim()
+                    .strip_prefix("/levels/")
+                    .unwrap_or(self.map.trim())
+            });
+        if map.is_empty() {
+            "map".to_string()
+        } else {
+            map.to_string()
+        }
+    }
+
+    pub fn server_key(&self) -> String {
+        let suffix = self.key.trim().trim_matches('_');
+        let suffix = if suffix.is_empty() { "public" } else { suffix };
+        format!("{}_{}", self.map_name(), suffix)
+    }
+
     pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Self, String> {
         let mut cfg = Self::default();
         let mut iter = args.into_iter();
@@ -203,7 +229,7 @@ pub fn run() -> Result<(), String> {
         .public_endpoint
         .clone()
         .unwrap_or_else(|| format!("{}:{}", guess_local_ip(), cfg.p2p_port));
-    let full_key = format!("{}|{}", cfg.key, cfg.map);
+    let full_key = cfg.server_key();
     let session = session_id(&full_key);
     let id = PeerId::from_seed(format!("hub|{}|{}", cfg.name, public_endpoint).as_bytes());
 
