@@ -1069,6 +1069,11 @@ impl Agent {
     }
 
     fn launch_beamng(&mut self) {
+        if beamng_is_running() {
+            self.beammp_state = "running".to_string();
+            self.log("BeamNG is already running; refusing to launch a second instance");
+            return;
+        }
         // BeamNG's mod manager may prune the mounted zip after loading it. Put
         // it back before every launch so the native client is always present.
         if let Some(user_path) = beamng_user_path() {
@@ -1077,6 +1082,7 @@ impl Agent {
                     "could not refresh native mod before launch: {error}"
                 ));
             }
+            clear_beamng_cef_lock(&user_path);
         }
         let Some(game) = find_beamng_game() else {
             self.beammp_state = "error: BeamNG not found".to_string();
@@ -2698,6 +2704,57 @@ fn open_dashboard(url: &str) {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
+    }
+}
+
+fn beamng_is_running() -> bool {
+    #[cfg(unix)]
+    {
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let path = entry.path().join("cmdline");
+                let Ok(bytes) = std::fs::read(path) else {
+                    continue;
+                };
+                let mut args = bytes.split(|byte| *byte == 0);
+                let Some(argv0) = args.next() else {
+                    continue;
+                };
+                let argv0 = String::from_utf8_lossy(argv0);
+                if !argv0.ends_with("BeamNG.drive.x64") {
+                    continue;
+                }
+                let mut renderer = false;
+                for arg in args {
+                    if arg.starts_with(b"--type=") {
+                        renderer = true;
+                        break;
+                    }
+                }
+                if !renderer {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(output) = std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq BeamNG.drive.x64.exe", "/NH"])
+            .output()
+        {
+            if String::from_utf8_lossy(&output.stdout).contains("BeamNG.drive.x64.exe") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn clear_beamng_cef_lock(user_path: &std::path::Path) {
+    let cef = user_path.join("temp").join("html").join("cef_150");
+    for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let _ = std::fs::remove_file(cef.join(name));
     }
 }
 
