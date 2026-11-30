@@ -1253,6 +1253,17 @@ impl Agent {
             Ok(s) => s,
             Err(_) => return,
         };
+        if let Some(map) = text.strip_prefix("BMMap:") {
+            let map = map.trim();
+            if !map.is_empty() && map.len() <= 200 {
+                if let Ok(mut dashboard) = self.dashboard.lock() {
+                    if dashboard.map != map {
+                        dashboard.map = map.to_string();
+                        web::push_log(&self.logs, format!("live game map: {map}"));
+                    }
+                }
+            }
+        }
         match text.as_bytes()[0] {
             b'p' => {
                 send_game_text(&self.shared, "p");
