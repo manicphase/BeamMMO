@@ -1647,15 +1647,20 @@ impl Agent {
                     web::push_log(&self.logs, format!("live game map: {map}"));
                 }
                 if new_name != old_name {
-                    // Existing peers belong to the previous map's swarm. Keep
-                    // the game socket alive, but do not inject their vehicles
-                    // into the new level. The next deliberate agent restart
-                    // joins the new map's swarm.
-                    self.remote_world_enabled = false;
                     self.remotes.clear();
                     self.pending_positions.clear();
-                    send_game_text(&self.shared, "BMMStats:0,0,0,0,0,0");
-                    self.log("remote world frozen for the new map until restart");
+                    self.local_spawns.clear();
+                    self.local_positions.clear();
+                    self.remote_world_enabled = false;
+                    match self.swap_swarm() {
+                        Ok(()) => {
+                            self.remote_world_enabled = true;
+                            self.log("new map swarm started");
+                        }
+                        Err(error) => {
+                            self.log(format!("new map swarm failed: {error}"));
+                        }
+                    }
                 }
             }
         }
@@ -1675,6 +1680,82 @@ impl Agent {
             b'C' => self.on_local_chat(text),
             _ => {}
         }
+    }
+
+    fn swap_swarm(&mut self) -> Result<(), String> {
+        let peer_id = self.node.local_id();
+        let position = self.node.position();
+        let private = self.cfg.private_mode;
+        let bind = if private {
+            "127.0.0.1:0".to_string()
+        } else {
+            "0.0.0.0:0".to_string()
+        };
+        let mut transport =
+            TcpTransport::bind(&bind, peer_id).map_err(|e| format!("new swarm TCP bind: {e}"))?;
+        let p2p_port = transport.local_addr().map_err(|e| e.to_string())?.port();
+        let public = if private {
+            String::new()
+        } else {
+            format!("{}:{}", self.lan_ip, p2p_port)
+        };
+        transport.set_public_endpoint(public.clone().into_bytes());
+        let session = session_id(&self.cfg.server_key());
+        let mut nc = NodeConfig::new(session);
+        nc.upload_radii = self.cfg.upload_radii();
+        nc.download_radii = self.cfg.download_radii();
+        nc.upload_bps = self.cfg.upload_bps;
+        nc.download_bps = self.cfg.download_bps;
+        nc.band = self.cfg.band_config();
+        nc.max_connections = self.cfg.max_connections;
+        nc.advertise_as_bootstrap = self.cfg.host || self.cfg.seed_only;
+        nc.bootstrap_seeds = self
+            .cfg
+            .seed
+            .clone()
+            .map(|s| s.into_bytes())
+            .into_iter()
+            .collect();
+        nc.relay_for_others = self.cfg.host || self.cfg.seed_only;
+        nc.relay_via = self
+            .cfg
+            .relay_endpoints()
+            .into_iter()
+            .map(|s| s.into_bytes())
+            .collect();
+        nc.private_mode = private;
+        let mut node = Node::new(peer_id, nc, Box::new(transport));
+        node.set_position(position);
+        if let Some(token) = &self.cfg.hub_token {
+            node.set_hub_token(token.clone());
+        }
+        let mut fast_udp_port = 0u16;
+        if self.cfg.punch && !private {
+            if let Ok(mut udp) = UdpTransport::bind("0.0.0.0:0", peer_id) {
+                fast_udp_port = udp.local_addr().map(|a| a.port()).unwrap_or(0);
+                let advertised = format!("{}:{}", self.lan_ip, fast_udp_port);
+                udp.set_public_endpoint(advertised.into_bytes());
+                node.attach_fast_transport(Box::new(udp));
+            }
+        }
+        self.node = node;
+        self.p2p_port = p2p_port;
+        self.fast_udp_port = fast_udp_port;
+        self.public_endpoint = public;
+        self.next_pid = 1;
+        self.next_vid = 1;
+        self.traffic_relay = None;
+        self.traffic_vids.clear();
+        self.traffic_count = 0;
+        self.traffic_record_path.clear();
+        send_game_text(&self.shared, "BMMStats:0,0,0,0,0,0");
+        self.log(format!(
+            "swarm switched to {} on TCP {} / UDP {}",
+            self.cfg.server_key(),
+            self.p2p_port,
+            self.fast_udp_port
+        ));
+        Ok(())
     }
 
     fn ingest_traffic(&mut self, json: &str) {
