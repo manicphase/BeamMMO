@@ -321,6 +321,7 @@ struct Agent {
     traffic_record_path: String,
     traffic_relay: Option<TrafficRelay>,
     traffic_vids: HashSet<u16>,
+    remote_world_enabled: bool,
     game_feed_samples: VecDeque<f32>,
     last_render_adjust_ms: u64,
 }
@@ -818,6 +819,7 @@ impl Agent {
             traffic_record_path: String::new(),
             traffic_relay: None,
             traffic_vids: HashSet::new(),
+            remote_world_enabled: true,
             game_feed_samples: VecDeque::new(),
             last_render_adjust_ms: 0,
         })
@@ -1644,6 +1646,17 @@ impl Agent {
                 } else {
                     web::push_log(&self.logs, format!("live game map: {map}"));
                 }
+                if new_name != old_name {
+                    // Existing peers belong to the previous map's swarm. Keep
+                    // the game socket alive, but do not inject their vehicles
+                    // into the new level. The next deliberate agent restart
+                    // joins the new map's swarm.
+                    self.remote_world_enabled = false;
+                    self.remotes.clear();
+                    self.pending_positions.clear();
+                    send_game_text(&self.shared, "BMMStats:0,0,0,0,0,0");
+                    self.log("remote world frozen for the new map until restart");
+                }
             }
         }
         match text.as_bytes()[0] {
@@ -2065,6 +2078,9 @@ impl Agent {
     }
 
     fn handle_remote_app(&mut self, owner: PeerId, msg: AppMsg) {
+        if !self.remote_world_enabled {
+            return;
+        }
         match msg {
             AppMsg::PlayerInfo { name, role } => {
                 let mut changed = false;
@@ -2237,6 +2253,9 @@ impl Agent {
     }
 
     fn handle_remote_positions(&mut self, owner: PeerId, entries: Vec<PositionState>) {
+        if !self.remote_world_enabled {
+            return;
+        }
         for entry in entries {
             {
                 let player = self.ensure_remote(owner);
