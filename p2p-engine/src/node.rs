@@ -117,6 +117,8 @@ struct HiddenAuth {
 #[derive(Clone, Debug)]
 pub struct PeerSnapshot {
     pub id: PeerId,
+    /// TCP endpoint used to dial this peer directly.
+    pub endpoint: Endpoint,
     pub position: Vec3,
     pub distance: f32,
     /// Highest of the two directional tiers (for display/back-compat).
@@ -642,6 +644,7 @@ impl Node {
             .values()
             .map(|p| PeerSnapshot {
                 id: p.descriptor.id,
+                endpoint: p.descriptor.endpoint.clone(),
                 position: p.descriptor.position,
                 distance: p.distance,
                 tier: p.send_tier.max(p.recv_tier),
@@ -666,6 +669,7 @@ impl Node {
     pub fn peer_snapshot(&self, id: PeerId) -> Option<PeerSnapshot> {
         self.peers.get(&id).map(|p| PeerSnapshot {
             id,
+            endpoint: p.descriptor.endpoint.clone(),
             position: p.descriptor.position,
             distance: p.distance,
             tier: p.send_tier.max(p.recv_tier),

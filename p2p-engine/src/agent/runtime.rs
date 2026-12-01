@@ -322,6 +322,7 @@ struct Agent {
     traffic_relay: Option<TrafficRelay>,
     traffic_vids: HashSet<u16>,
     remote_world_enabled: bool,
+    historic_peers: Vec<crate::transport::Endpoint>,
     game_feed_samples: VecDeque<f32>,
     last_render_adjust_ms: u64,
 }
@@ -820,6 +821,7 @@ impl Agent {
             traffic_relay: None,
             traffic_vids: HashSet::new(),
             remote_world_enabled: true,
+            historic_peers: Vec::new(),
             game_feed_samples: VecDeque::new(),
             last_render_adjust_ms: 0,
         })
@@ -1683,16 +1685,36 @@ impl Agent {
     }
 
     fn swap_swarm(&mut self) -> Result<(), String> {
+        // Remember every TCP endpoint seen in the old swarm. The new node will
+        // dial these peers; the P2P session handshake rejects peers that are on
+        // a different map, and accepts the ones still on this map.
+        for peer in self.node.peers() {
+            if !peer.endpoint.is_empty() && !self.historic_peers.contains(&peer.endpoint) {
+                self.historic_peers.push(peer.endpoint);
+            }
+        }
         let peer_id = self.node.local_id();
         let position = self.node.position();
         let private = self.cfg.private_mode;
+        let previous_port = self.p2p_port;
+        // Release the old listener before binding the same TCP port for the new
+        // swarm. Keeping this port stable is what lets peers that were on the
+        // previous map find the new session and answer the session handshake.
+        let dummy_transport = TcpTransport::bind("127.0.0.1:0", peer_id)
+            .map_err(|e| format!("dummy swarm TCP bind: {e}"))?;
+        let dummy = Node::new(peer_id, NodeConfig::new(0), Box::new(dummy_transport));
+        let old_node = std::mem::replace(&mut self.node, dummy);
+        drop(old_node);
         let bind = if private {
-            "127.0.0.1:0".to_string()
+            format!("127.0.0.1:{previous_port}")
         } else {
-            "0.0.0.0:0".to_string()
+            format!("0.0.0.0:{previous_port}")
         };
-        let mut transport =
-            TcpTransport::bind(&bind, peer_id).map_err(|e| format!("new swarm TCP bind: {e}"))?;
+        let mut transport = match TcpTransport::bind(&bind, peer_id) {
+            Ok(transport) => transport,
+            Err(_) => TcpTransport::bind("0.0.0.0:0", peer_id)
+                .map_err(|e| format!("new swarm TCP bind: {e}"))?,
+        };
         let p2p_port = transport.local_addr().map_err(|e| e.to_string())?.port();
         let public = if private {
             String::new()
