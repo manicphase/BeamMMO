@@ -1632,11 +1632,15 @@ impl Agent {
                     self.remotes.clear();
                     self.local_spawns.clear();
                     self.local_positions.clear();
-                    // Recreate the P2P session only when the map name (and thus
-                    // the swarm key) actually changes. A path change from
-                    // info.json to main.level.json stays in the same swarm and
-                    // must not drop the local vehicle spawn.
-                    self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
+                    // Never restart the whole agent while the player is in
+                    // the game: that closes the game-facing socket and is the
+                    // reconnect failure seen on map changes. The configured key
+                    // updates immediately; the P2P swarm is switched on the
+                    // next deliberate agent restart.
+                    self.log(format!(
+                        "map changed; session {} will apply on next agent restart",
+                        self.cfg.server_key()
+                    ));
                 } else {
                     web::push_log(&self.logs, format!("live game map: {map}"));
                 }
