@@ -1305,6 +1305,55 @@ async function applyBandwidth() {
   }
 }
 
+async function addBootstrap() {
+  const input = $('bootInput');
+  const msg = $('bootMsg');
+  const address = (input.value || '').trim();
+  if (!address) {
+    msg.textContent = 'Enter a bootstrap address (host:port).';
+    msg.style.color = 'var(--orange)';
+    return;
+  }
+  msg.textContent = 'Sending bootstrap…';
+  msg.style.color = 'var(--dim)';
+  try {
+    const response = await fetch('/api/bootstrap', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({address})
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+    msg.textContent = 'Bootstrap accepted: ' + address + ' — waiting for peer handshake…';
+    msg.style.color = 'var(--green)';
+    input.value = '';
+    setTimeout(refresh, 800);
+  } catch (error) {
+    msg.textContent = 'Bootstrap failed: ' + error.message;
+    msg.style.color = 'var(--red)';
+  }
+}
+
+async function openInternet() {
+  const msg = $('bootMsg');
+  const state = $('hostState');
+  msg.textContent = 'Requesting public endpoint…';
+  msg.style.color = 'var(--dim)';
+  state.textContent = 'requesting…';
+  try {
+    const response = await fetch('/api/host/open', {method: 'POST'});
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+    msg.textContent = 'Public endpoint requested. Check “Your bootstrap address” and the host state.';
+    msg.style.color = 'var(--green)';
+    setTimeout(refresh, 1000);
+  } catch (error) {
+    msg.textContent = 'Could not open internet: ' + error.message;
+    msg.style.color = 'var(--red)';
+    state.textContent = 'not hosting';
+  }
+}
+
 function renderPorts(d) {
   const tcp = $('p2pPort'), udp = $('p2pUdpPort');
   if (!portsDirty && document.activeElement !== tcp) tcp.value = Number(d.p2p_port || 0);
