@@ -67,6 +67,8 @@ pub struct AgentConfig {
     /// Run only the swarm node: no local BeamMP/game listener. Useful for a
     /// public relay seed on a VPS.
     pub seed_only: bool,
+    /// Capture and broadcast this player's local AI traffic.
+    pub ai_traffic: bool,
     /// Hide this peer behind the seed/relay hub; no direct endpoints are shared.
     pub private_mode: bool,
     /// Account token accepted by the hub for private mode.
@@ -248,6 +250,7 @@ impl Default for AgentConfig {
             punch: true,
             public_p2p_endpoint: None,
             seed: None,
+            ai_traffic: true,
             relays: Vec::new(),
             no_relay: false,
             no_port_forward: false,
@@ -393,6 +396,7 @@ impl AgentConfig {
                         .map_err(|_| "--p2p-udp-port must be a number".to_string())?
                 }
                 "--no-punch" => cfg.punch = false,
+                "--no-ai-traffic" => cfg.ai_traffic = false,
                 "--private" | "--hide-ip" => cfg.private_mode = true,
                 "--hub-token" => cfg.hub_token = Some(value("--hub-token")?),
                 "--public-endpoint" => cfg.public_p2p_endpoint = Some(value("--public-endpoint")?),

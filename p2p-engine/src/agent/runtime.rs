@@ -1072,7 +1072,11 @@ impl Agent {
             }
             self.handle_dashboard_actions();
             self.poll_beammp();
-            if self.cfg.host && !self.cfg.map.is_empty() && self.traffic_relay.is_none() {
+            if self.cfg.ai_traffic
+                && !self.cfg.seed_only
+                && !self.cfg.map.is_empty()
+                && self.traffic_relay.is_none()
+            {
                 match TrafficRelay::start(&self.cfg) {
                     Ok(relay) => {
                         self.traffic_relay = Some(relay);
@@ -1819,7 +1823,7 @@ impl Agent {
     }
 
     fn ingest_traffic(&mut self, json: &str) {
-        if !self.cfg.host {
+        if !self.cfg.ai_traffic {
             return;
         }
         let frame: serde_json::Value = match serde_json::from_str(json) {
@@ -1897,7 +1901,7 @@ impl Agent {
                     v
                 });
                 let first_local = self.local_spawns.is_empty();
-                let is_ai = self.cfg.host && !first_local;
+                let is_ai = self.cfg.ai_traffic && !first_local;
                 if !is_ai {
                     if let Some(pos) = beam::extract_pos(&car) {
                         if traffic_position_valid(&pos) {
