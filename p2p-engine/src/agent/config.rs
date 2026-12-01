@@ -97,6 +97,7 @@ pub struct SavedConfig {
     pub name: String,
     pub key: String,
     pub map: String,
+    pub seed: Option<String>,
     pub p2p_port: u16,
     pub p2p_udp_port: u16,
     pub upload_bps: u32,
@@ -115,6 +116,7 @@ impl Default for SavedConfig {
             name: cfg.name,
             key: cfg.key,
             map: cfg.map,
+            seed: cfg.seed,
             p2p_port: cfg.p2p_port,
             p2p_udp_port: cfg.p2p_udp_port,
             upload_bps: cfg.upload_bps,
@@ -188,6 +190,9 @@ impl SavedConfig {
             cfg.name = self.name.clone();
         }
         cfg.key = self.key.clone();
+        if let Some(seed) = self.seed.clone().filter(|seed| !seed.trim().is_empty()) {
+            cfg.seed = Some(seed);
+        }
         // The live game reports the map; do not preselect or restore one.
         // cfg.map stays empty until a BMMap packet arrives.
         cfg.p2p_port = self.p2p_port;
@@ -206,6 +211,7 @@ impl SavedConfig {
             name: cfg.name.clone(),
             key: cfg.key.clone(),
             map: cfg.map.clone(),
+            seed: cfg.seed.clone(),
             p2p_port: cfg.p2p_port,
             p2p_udp_port: cfg.p2p_udp_port,
             upload_bps: cfg.upload_bps,

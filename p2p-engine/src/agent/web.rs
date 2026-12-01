@@ -1324,7 +1324,7 @@ async function addBootstrap() {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
-    msg.textContent = 'Bootstrap accepted: ' + address + ' — waiting for peer handshake…';
+    msg.textContent = 'Bootstrap saved: ' + address + ' — waiting for peer handshake…';
     msg.style.color = 'var(--green)';
     input.value = '';
     setTimeout(refresh, 800);

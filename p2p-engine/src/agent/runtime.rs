@@ -1179,7 +1179,13 @@ impl Agent {
                         continue;
                     }
                     self.node.add_bootstrap_seed(address.as_bytes().to_vec());
-                    self.log(format!("bootstrap added: {address}"));
+                    self.cfg.seed = Some(address.to_string());
+                    match self.cfg.save() {
+                        Ok(()) => self.log(format!("bootstrap saved for future starts: {address}")),
+                        Err(error) => {
+                            self.log(format!("bootstrap active but could not save: {error}"))
+                        }
+                    }
                 }
                 web::DashboardAction::OpenInternet => {
                     if self.cfg.private_mode {
