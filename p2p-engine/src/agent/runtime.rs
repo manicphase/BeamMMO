@@ -74,6 +74,20 @@ struct RemotePlayer {
     vehicles: HashMap<u16, RemoteVehicle>,
 }
 
+fn traffic_position_valid(pos: &[f32; 3]) -> bool {
+    pos.iter().all(|v| v.is_finite())
+        && pos[0].abs() <= 5_000.0
+        && pos[1].abs() <= 5_000.0
+        && pos[2] >= 0.0
+        && pos[2] <= 1_000.0
+}
+
+fn traffic_json_position_valid(data: &str) -> bool {
+    beam::extract_pos(data)
+        .map(|pos| traffic_position_valid(&pos))
+        .unwrap_or(false)
+}
+
 struct TrafficRelay {
     child: Child,
     tcp: TcpStream,
@@ -190,6 +204,9 @@ impl TrafficRelay {
     }
 
     fn push_position(&mut self, vid: u16, data: &str) -> Result<(), String> {
+        if !traffic_json_position_valid(data) {
+            return Ok(());
+        }
         ai_write_frame(&mut self.tcp, format!("Zp:0-{vid}:{data}").as_bytes())
     }
 
@@ -201,6 +218,21 @@ impl TrafficRelay {
             let Some(id) = car.get("id").and_then(|v| v.as_u64()) else {
                 continue;
             };
+            let valid_position = car
+                .get("pos")
+                .and_then(|p| p.as_array())
+                .and_then(|p| {
+                    Some([
+                        p.first()?.as_f64()? as f32,
+                        p.get(1)?.as_f64()? as f32,
+                        p.get(2)?.as_f64()? as f32,
+                    ])
+                })
+                .map(|p| traffic_position_valid(&p))
+                .unwrap_or(false);
+            if !valid_position {
+                continue;
+            }
             let vid = if let Some(vid) = self.ids.get(&id) {
                 *vid
             } else {
@@ -1824,12 +1856,15 @@ impl Agent {
         if pid != LOCAL_PID {
             return;
         }
-        if let Some(pos) = beam::extract_pos(&data) {
-            self.node.set_position(Vec3::new(pos[0], pos[1], pos[2]));
-        }
         if self.traffic_vids.contains(&vid) {
             if let Some(relay) = self.traffic_relay.as_mut() {
                 let _ = relay.push_position(vid, &data);
+            }
+            return;
+        }
+        if let Some(pos) = beam::extract_pos(&data) {
+            if traffic_position_valid(&pos) {
+                self.node.set_position(Vec3::new(pos[0], pos[1], pos[2]));
             }
         }
         self.local_positions.insert(vid, data);
@@ -1855,15 +1890,20 @@ impl Agent {
                     self.next_vid = v.wrapping_add(1);
                     v
                 });
-                if let Some(pos) = beam::extract_pos(&car) {
-                    self.node.set_position(Vec3::new(pos[0], pos[1], pos[2]));
+                let first_local = self.local_spawns.is_empty();
+                let is_ai = self.cfg.host && !first_local;
+                if !is_ai {
+                    if let Some(pos) = beam::extract_pos(&car) {
+                        if traffic_position_valid(&pos) {
+                            self.node.set_position(Vec3::new(pos[0], pos[1], pos[2]));
+                        }
+                    }
                 }
                 if self.cfg.verbose {
                     println!("[game] local spawn vid={vid}");
                 }
-                let first_local = self.local_spawns.is_empty();
                 self.local_spawns.insert(vid, car.clone());
-                if self.cfg.host && !first_local {
+                if is_ai {
                     self.traffic_vids.insert(vid);
                     self.traffic_count = self.traffic_vids.len();
                     if let Some(relay) = self.traffic_relay.as_mut() {
@@ -1882,15 +1922,17 @@ impl Agent {
                     &beam::format_spawn(LOCAL_PID, &role, &name, vid, &car),
                 );
 
-                let msg = AppMsg::Spawn {
-                    name,
-                    role,
-                    vid,
-                    car,
+                if !is_ai {
+                    let msg = AppMsg::Spawn {
+                        name,
+                        role,
+                        vid,
+                        car,
+                    }
+                    .encode();
+                    self.node.broadcast_app(msg, Tier::LowFreq, true);
+                    self.publish_positions();
                 }
-                .encode();
-                self.node.broadcast_app(msg, Tier::LowFreq, true);
-                self.publish_positions();
             }
             b'd' => {
                 if let Some(vid) = beam::parse_delete(text) {
@@ -2826,6 +2868,7 @@ impl Agent {
         let mut spawns: Vec<VehicleSpawn> = self
             .local_spawns
             .iter()
+            .filter(|(vid, _)| !self.traffic_vids.contains(vid))
             .map(|(vid, car)| VehicleSpawn {
                 vid: *vid,
                 car: car.clone(),
@@ -2835,6 +2878,7 @@ impl Agent {
         let mut positions: Vec<PositionState> = self
             .local_positions
             .iter()
+            .filter(|(vid, _)| !self.traffic_vids.contains(vid))
             .map(|(vid, json)| PositionState {
                 vid: *vid,
                 json: json.clone(),
@@ -2857,6 +2901,7 @@ impl Agent {
         let mut entries: Vec<PositionState> = self
             .local_positions
             .iter()
+            .filter(|(vid, _)| !self.traffic_vids.contains(vid))
             .map(|(vid, json)| PositionState {
                 vid: *vid,
                 json: json.clone(),
