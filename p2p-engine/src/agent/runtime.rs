@@ -2184,6 +2184,28 @@ impl Agent {
         if !self.remote_world_enabled {
             return;
         }
+        if let AppMsg::Forward { owner, payload } = msg {
+            if let Some(inner) = AppMsg::decode(&payload) {
+                self.apply_remote_app(owner, inner);
+            }
+            return;
+        }
+        if self.cfg.host || self.cfg.seed_only {
+            let forwarded = AppMsg::Forward {
+                owner,
+                payload: msg.encode(),
+            }
+            .encode();
+            for peer in self.node.peers() {
+                if peer.id != owner {
+                    self.node.send_app(peer.id, forwarded.clone());
+                }
+            }
+        }
+        self.apply_remote_app(owner, msg);
+    }
+
+    fn apply_remote_app(&mut self, owner: PeerId, msg: AppMsg) {
         match msg {
             AppMsg::PlayerInfo { name, role } => {
                 let mut changed = false;
@@ -2350,6 +2372,11 @@ impl Agent {
                 if wants {
                     let snapshot = self.build_snapshot();
                     self.node.send_app(owner, snapshot);
+                }
+            }
+            AppMsg::Forward { owner, payload } => {
+                if let Some(inner) = AppMsg::decode(&payload) {
+                    self.apply_remote_app(owner, inner);
                 }
             }
         }

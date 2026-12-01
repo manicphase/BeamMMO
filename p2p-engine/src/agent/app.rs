@@ -79,6 +79,12 @@ pub enum AppMsg {
     },
     /// Ask a newly-activated peer to replay its world state.
     RequestSnapshot,
+    /// Host-side relay of another peer's application message. The original
+    /// owner is preserved so receivers still attribute vehicles to the AI peer.
+    Forward {
+        owner: PeerId,
+        payload: Vec<u8>,
+    },
 }
 
 impl AppMsg {
@@ -162,6 +168,12 @@ impl AppMsg {
             }
             AppMsg::RequestSnapshot => {
                 w.u8(11);
+            }
+            AppMsg::Forward { owner, payload } => {
+                w.u8(12);
+                w.fixed(owner.as_bytes());
+                w.u16_len(payload.len());
+                w.fixed(payload);
             }
         }
         w.buf
@@ -251,6 +263,16 @@ impl AppMsg {
                 }
             }
             11 => AppMsg::RequestSnapshot,
+            12 => {
+                let bytes = r.take(16)?;
+                let mut id = [0u8; 16];
+                id.copy_from_slice(bytes);
+                let n = r.u16()? as usize;
+                AppMsg::Forward {
+                    owner: PeerId::from_bytes(id),
+                    payload: r.take(n)?.to_vec(),
+                }
+            }
             _ => return None,
         })
     }
