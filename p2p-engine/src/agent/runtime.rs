@@ -112,6 +112,13 @@ impl TrafficRelay {
             32_500
         };
         let name = beam::sanitize_name(&format!("{} (AI)", cfg.name));
+        let seed = if cfg.host {
+            format!("127.0.0.1:{}", cfg.p2p_port)
+        } else {
+            cfg.seed
+                .clone()
+                .unwrap_or_else(|| format!("127.0.0.1:{}", cfg.p2p_port))
+        };
         let child = Command::new(exe)
             .args([
                 "--name",
@@ -127,7 +134,8 @@ impl TrafficRelay {
                 "--p2p-udp-port",
                 "0",
                 "--seed",
-                &format!("127.0.0.1:{}", cfg.p2p_port),
+                &seed,
+                "--no-ai-traffic",
                 "--no-web",
                 "--no-open-dashboard",
                 "--no-port-forward",
@@ -2532,7 +2540,7 @@ impl Agent {
                     .and_then(|vehicle| self.remote_vehicle_distance(vehicle, local_position))
                     .map(|distance| distance < SPAWN_EXCLUSION_M)
                     .unwrap_or(false);
-                if too_close {
+                if too_close && !name.ends_with("(AI)") {
                     return;
                 }
             }
