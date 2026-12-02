@@ -1973,13 +1973,10 @@ impl Agent {
                     self.local_entities.insert(vid, entity);
                     entity
                 };
-                let first_local = self.local_spawns.is_empty();
-                // Only the first non-AI local vehicle is the player's published
-                // vehicle. Extra local objects (AI traffic or a stale native
-                // copy of a remote car) must not be published as WorkLaptop.
-                let duplicate_player_vehicle =
-                    self.local_player_vid.is_some() && self.local_player_vid != Some(vid);
-                let is_ai = (self.cfg.ai_traffic && !first_local) || duplicate_player_vehicle;
+                // Every local `Os` spawn is a player-owned vehicle. AI traffic
+                // is ingested through the separate BMMTraffic path; classifying
+                // by spawn order incorrectly discards a legitimate second car.
+                let is_ai = false;
                 if !is_ai {
                     self.local_player_spawned = true;
                     self.local_player_vid = Some(vid);
