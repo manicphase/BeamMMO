@@ -1,5 +1,6 @@
 use std::env;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,9 @@ pub struct AgentConfig {
     /// Shared session/map key. Peers with different keys never talk.
     pub key: String,
     pub name: String,
+    /// Persistent per-install identity. Derived into the P2P PeerId so restarts
+    /// keep the same logical player instead of appearing as a new peer.
+    pub instance_id: String,
     pub role: String,
     /// BeamNG level, e.g. `/levels/italy/info.json`.
     pub map: String,
@@ -98,6 +102,8 @@ pub struct AgentConfig {
 pub struct SavedConfig {
     pub name: String,
     pub key: String,
+    #[serde(default)]
+    pub instance_id: String,
     pub map: String,
     pub seed: Option<String>,
     pub p2p_port: u16,
@@ -117,6 +123,7 @@ impl Default for SavedConfig {
         Self {
             name: cfg.name,
             key: cfg.key,
+            instance_id: cfg.instance_id,
             map: cfg.map,
             seed: cfg.seed,
             p2p_port: cfg.p2p_port,
@@ -172,10 +179,19 @@ impl SavedConfig {
 
     pub fn load() -> Self {
         let path = Self::path();
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::default();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            // Persist the generated instance identity on first run too, not
+            // only when an existing config is migrated.
+            let config = Self::default();
+            let _ = config.save();
+            return config;
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let mut config: Self = serde_json::from_str(&text).unwrap_or_default();
+        if config.instance_id.trim().is_empty() {
+            config.instance_id = new_instance_id();
+            let _ = config.save();
+        }
+        config
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -192,6 +208,9 @@ impl SavedConfig {
             cfg.name = self.name.clone();
         }
         cfg.key = self.key.clone();
+        if !self.instance_id.trim().is_empty() {
+            cfg.instance_id = self.instance_id.clone();
+        }
         if let Some(seed) = self.seed.clone().filter(|seed| !seed.trim().is_empty()) {
             cfg.seed = Some(seed);
         }
@@ -212,6 +231,7 @@ impl SavedConfig {
         Self {
             name: cfg.name.clone(),
             key: cfg.key.clone(),
+            instance_id: cfg.instance_id.clone(),
             map: cfg.map.clone(),
             seed: cfg.seed.clone(),
             p2p_port: cfg.p2p_port,
@@ -225,6 +245,17 @@ impl SavedConfig {
             simplify_remote_vehicles: cfg.simplify_remote_vehicles,
         }
     }
+}
+
+/// Generate a persistent identity seed on first use. The exact format is
+/// opaque; what matters is that it is stored once and reused.
+fn new_instance_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    format!("{nanos:032x}{pid:08x}")
 }
 
 impl AgentConfig {
@@ -242,6 +273,7 @@ impl Default for AgentConfig {
         Self {
             key: "public".to_string(),
             name: "Player".to_string(),
+            instance_id: new_instance_id(),
             role: "USER".to_string(),
             map: String::new(),
             game_port: 30814,

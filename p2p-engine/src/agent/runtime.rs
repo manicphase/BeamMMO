@@ -404,11 +404,15 @@ impl Agent {
             .map(|(_, _, port)| *port)
             .unwrap_or(cfg.game_port);
 
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let peer_id = PeerId::from_seed(format!("{}|{}|{}", cfg.name, game_port, nonce).as_bytes());
+        let peer_id = if cfg.instance_id.trim().is_empty() {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            PeerId::from_seed(format!("{}|{}|{}", cfg.name, game_port, nonce).as_bytes())
+        } else {
+            PeerId::from_seed(format!("beammo-instance|{}", cfg.instance_id).as_bytes())
+        };
         let p2p_bind_addr = if cfg.private_mode {
             // Private peers never accept direct connections; the only socket
             // they need is the outbound one to the hub.
