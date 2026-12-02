@@ -1906,6 +1906,9 @@ impl Agent {
                 self.node.set_position(Vec3::new(pos[0], pos[1], pos[2]));
             }
         }
+        self.next_position_seq = self.next_position_seq.wrapping_add(1);
+        let seq = self.next_position_seq;
+        self.local_position_seq.insert(vid, seq);
         self.local_positions.insert(vid, data);
         self.publish_positions();
     }
