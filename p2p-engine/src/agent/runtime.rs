@@ -2064,6 +2064,12 @@ impl Agent {
         for owner in owners {
             self.inject_remote_player(&owner);
         }
+        for peer in self.node.peers() {
+            if peer.active {
+                self.node
+                    .send_app(peer.id, AppMsg::RequestSnapshot.encode());
+            }
+        }
         self.send_player_list();
         self.enforce_render_cap();
         println!("[game] sync requested (H) — sent local world state");
@@ -2121,7 +2127,7 @@ impl Agent {
         } else {
             self.remove_remote(id, false);
         }
-        if send_data {
+        if send_data || peer.active {
             let snapshot = self.build_snapshot();
             self.node.send_app(id, snapshot);
         }
@@ -2488,11 +2494,13 @@ impl Agent {
                 self.send_player_list();
             }
             AppMsg::RequestSnapshot => {
-                // Only answer if we also consider this peer a real data peer.
+                // Answer any active peer. The requester may have connected after
+                // our local vehicle spawned, so a directional send-tier check
+                // here can otherwise leave it with positions but no car config.
                 let wants = self
                     .node
                     .peer_snapshot(owner)
-                    .map(|p| p.active && p.send_tier >= Tier::LowFreq)
+                    .map(|p| p.active)
                     .unwrap_or(false);
                 if wants {
                     let snapshot = self.build_snapshot();
