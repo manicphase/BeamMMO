@@ -1624,6 +1624,7 @@ impl Agent {
                     .map_or(true, |current| connection >= current)
                 {
                     self.connection = Some(connection);
+                    self.reset_game_session();
                     send_game_text(
                         &self.shared,
                         &format!(
@@ -1664,6 +1665,7 @@ impl Agent {
                 }
                 .encode();
                 self.node.broadcast_app(left, Tier::Gossip, true);
+                self.reset_game_session();
             }
             GameEvent::Packet(packet) => self.handle_game_packet(&packet),
         }
@@ -2105,6 +2107,25 @@ impl Agent {
         if let Some((name, message)) = beam::parse_chat(text) {
             let msg = AppMsg::Chat { name, message }.encode();
             self.node.broadcast_app(msg, Tier::Gossip, true);
+        }
+    }
+
+    /// A new launcher/game session starts with an empty BeamNG world.
+    /// Never carry injected/local-player state across sessions: stale injected
+    /// flags suppress the replay, while stale local entities can be mistaken
+    /// for a second player's vehicle.
+    fn reset_game_session(&mut self) {
+        self.local_spawns.clear();
+        self.local_positions.clear();
+        self.local_position_seq.clear();
+        self.local_entities.clear();
+        self.local_player_spawned = false;
+        self.local_player_vid = None;
+        self.pending_positions.clear();
+        for player in self.remotes.values_mut() {
+            for vehicle in player.vehicles.values_mut() {
+                vehicle.injected = false;
+            }
         }
     }
 
