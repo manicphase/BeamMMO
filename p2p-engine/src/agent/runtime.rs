@@ -2498,7 +2498,7 @@ impl Agent {
                 self.inject_remote_spawn(owner, entity);
                 self.send_player_list();
             }
-            AppMsg::Delete { entity, vid } => {
+            AppMsg::Delete { entity, vid: _ } => {
                 // Ignore a delete that races a just-received snapshot/spawn.
                 // Disconnect cleanup uses remove_remote_with_name and is not
                 // subject to this grace period.
@@ -2510,15 +2510,18 @@ impl Agent {
                 {
                     return;
                 }
-                let deleted = self
+                // Delete by entity, then use the removed vehicle's own game vid.
+                // The vid carried in a late/retried Delete can refer to a reused
+                // game vehicle, so never use it to address a local game car.
+                let removed = self
                     .remotes
                     .get_mut(&owner)
-                    .and_then(|p| p.vehicles.remove(&entity))
-                    .map(|v| v.injected)
-                    .unwrap_or(false);
-                if deleted {
-                    if let Some(pid) = self.remotes.get(&owner).map(|p| p.pid) {
-                        send_game_text(&self.shared, &beam::format_delete(pid, vid));
+                    .and_then(|p| p.vehicles.remove(&entity));
+                if let Some(vehicle) = removed {
+                    if vehicle.injected {
+                        if let Some(pid) = self.remotes.get(&owner).map(|p| p.pid) {
+                            send_game_text(&self.shared, &beam::format_delete(pid, vehicle.vid));
+                        }
                     }
                 }
                 self.pending_positions.remove(&(owner, entity));
