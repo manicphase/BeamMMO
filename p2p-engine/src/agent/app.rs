@@ -11,14 +11,39 @@ use crate::identity::PeerId;
 const MAX_STRING: usize = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 
+/// Stable identity for one logical vehicle entity across peers. The BeamNG
+/// `vid` is only a local game id and may be reused; it is never used as the
+/// remote map key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EntityId([u8; 16]);
+
+impl EntityId {
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+    pub fn from_parts(owner: &PeerId, serial: u64) -> Self {
+        let mut bytes = *owner.as_bytes();
+        let mix = serial.to_le_bytes();
+        for i in 0..8 {
+            bytes[8 + i] ^= mix[i];
+        }
+        Self(bytes)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleSpawn {
+    pub entity: EntityId,
     pub vid: u16,
     pub car: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PositionState {
+    pub entity: EntityId,
     pub vid: u16,
     pub json: String,
 }
@@ -41,10 +66,12 @@ pub enum AppMsg {
     Spawn {
         name: String,
         role: String,
+        entity: EntityId,
         vid: u16,
         car: String,
     },
     Delete {
+        entity: EntityId,
         vid: u16,
     },
     /// A BeamMP control packet with a two-letter code (`Oc`, `Or`, `We`, `Vi`,
@@ -107,11 +134,13 @@ impl AppMsg {
                 w.string(role);
                 w.u16_len(spawns.len());
                 for s in spawns {
+                    w.fixed(s.entity.as_bytes());
                     w.u16(s.vid);
                     w.string(&s.car);
                 }
                 w.u16_len(positions.len());
                 for p in positions {
+                    w.fixed(p.entity.as_bytes());
                     w.u16(p.vid);
                     w.string(&p.json);
                 }
@@ -119,17 +148,20 @@ impl AppMsg {
             AppMsg::Spawn {
                 name,
                 role,
+                entity,
                 vid,
                 car,
             } => {
                 w.u8(3);
                 w.string(name);
                 w.string(role);
+                w.fixed(entity.as_bytes());
                 w.u16(*vid);
                 w.string(car);
             }
-            AppMsg::Delete { vid } => {
+            AppMsg::Delete { entity, vid } => {
                 w.u8(4);
+                w.fixed(entity.as_bytes());
                 w.u16(*vid);
             }
             AppMsg::Control { code, vid, data } => {
@@ -157,6 +189,7 @@ impl AppMsg {
                 w.u8(9);
                 w.u16_len(entries.len());
                 for p in entries {
+                    w.fixed(p.entity.as_bytes());
                     w.u16(p.vid);
                     w.string(&p.json);
                 }
@@ -195,7 +228,10 @@ impl AppMsg {
                 }
                 let mut spawns = Vec::with_capacity(spawn_count);
                 for _ in 0..spawn_count {
+                    let mut entity = [0u8; 16];
+                    entity.copy_from_slice(r.take(16)?);
                     spawns.push(VehicleSpawn {
+                        entity: EntityId::from_bytes(entity),
                         vid: r.u16()?,
                         car: r.string()?,
                     });
@@ -206,7 +242,10 @@ impl AppMsg {
                 }
                 let mut positions = Vec::with_capacity(pos_count);
                 for _ in 0..pos_count {
+                    let mut entity = [0u8; 16];
+                    entity.copy_from_slice(r.take(16)?);
                     positions.push(PositionState {
+                        entity: EntityId::from_bytes(entity),
                         vid: r.u16()?,
                         json: r.string()?,
                     });
@@ -218,13 +257,27 @@ impl AppMsg {
                     positions,
                 }
             }
-            3 => AppMsg::Spawn {
-                name: r.string()?,
-                role: r.string()?,
-                vid: r.u16()?,
-                car: r.string()?,
-            },
-            4 => AppMsg::Delete { vid: r.u16()? },
+            3 => {
+                let name = r.string()?;
+                let role = r.string()?;
+                let mut entity = [0u8; 16];
+                entity.copy_from_slice(r.take(16)?);
+                AppMsg::Spawn {
+                    name,
+                    role,
+                    entity: EntityId::from_bytes(entity),
+                    vid: r.u16()?,
+                    car: r.string()?,
+                }
+            }
+            4 => {
+                let mut entity = [0u8; 16];
+                entity.copy_from_slice(r.take(16)?);
+                AppMsg::Delete {
+                    entity: EntityId::from_bytes(entity),
+                    vid: r.u16()?,
+                }
+            }
             5 => AppMsg::Control {
                 code: [r.u8()?, r.u8()?],
                 vid: r.u16()?,
@@ -246,7 +299,10 @@ impl AppMsg {
                 }
                 let mut entries = Vec::with_capacity(count);
                 for _ in 0..count {
+                    let mut entity = [0u8; 16];
+                    entity.copy_from_slice(r.take(16)?);
                     entries.push(PositionState {
+                        entity: EntityId::from_bytes(entity),
                         vid: r.u16()?,
                         json: r.string()?,
                     });
@@ -360,10 +416,12 @@ mod tests {
                 name: "A".into(),
                 role: "USER".into(),
                 spawns: vec![VehicleSpawn {
+                    entity: EntityId::from_parts(&target, 1),
                     vid: 3,
                     car: "{\"jbm\":\"covet\"}".into(),
                 }],
                 positions: vec![PositionState {
+                    entity: EntityId::from_parts(&target, 1),
                     vid: 3,
                     json: "{\"pos\":[1,2,3]}".into(),
                 }],
@@ -371,10 +429,14 @@ mod tests {
             AppMsg::Spawn {
                 name: "A".into(),
                 role: "USER".into(),
+                entity: EntityId::from_parts(&target, 2),
                 vid: 3,
                 car: "{}".into(),
             },
-            AppMsg::Delete { vid: 3 },
+            AppMsg::Delete {
+                entity: EntityId::from_parts(&target, 2),
+                vid: 3,
+            },
             AppMsg::Control {
                 code: *b"We",
                 vid: 3,
@@ -391,6 +453,7 @@ mod tests {
             },
             AppMsg::Positions {
                 entries: vec![PositionState {
+                    entity: EntityId::from_parts(&target, 2),
                     vid: 3,
                     json: "{}".into(),
                 }],

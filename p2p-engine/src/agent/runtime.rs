@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::agent::app::{AppMsg, PositionState, VehicleSpawn};
+use crate::agent::app::{AppMsg, EntityId, PositionState, VehicleSpawn};
 use crate::agent::beam;
 use crate::agent::config::AgentConfig;
 use crate::agent::nat::{self, ForwardRequest, NatReport};
@@ -60,6 +60,8 @@ enum GameEvent {
 }
 
 struct RemoteVehicle {
+    entity: EntityId,
+    vid: u16,
     car: Option<String>,
     position: Option<String>,
     injected: bool,
@@ -71,7 +73,7 @@ struct RemotePlayer {
     role: String,
     visible: bool,
     announced: bool,
-    vehicles: HashMap<u16, RemoteVehicle>,
+    vehicles: HashMap<EntityId, RemoteVehicle>,
 }
 
 fn traffic_position_valid(pos: &[f32; 3]) -> bool {
@@ -211,6 +213,10 @@ impl TrafficRelay {
         self.push(&frame)
     }
 
+    fn push_delete(&mut self, vid: u16) -> Result<(), String> {
+        ai_write_frame(&mut self.tcp, format!("Od:0-{vid}").as_bytes())
+    }
+
     fn push_position(&mut self, vid: u16, data: &str) -> Result<(), String> {
         if !traffic_json_position_valid(data) {
             return Ok(());
@@ -317,8 +323,10 @@ struct Agent {
     node: Node,
     local_spawns: HashMap<u16, String>,
     local_positions: HashMap<u16, String>,
+    local_entities: HashMap<u16, EntityId>,
+    next_entity: u64,
     remotes: HashMap<PeerId, RemotePlayer>,
-    pending_positions: HashMap<(PeerId, u16), String>,
+    pending_positions: HashMap<(PeerId, EntityId), String>,
     next_pid: u8,
     next_vid: u16,
     ready: bool,
@@ -820,6 +828,8 @@ impl Agent {
             node,
             local_spawns: HashMap::new(),
             local_positions: HashMap::new(),
+            local_entities: HashMap::new(),
+            next_entity: 0,
             remotes: HashMap::new(),
             pending_positions: HashMap::new(),
             next_pid: 1,
@@ -1606,9 +1616,13 @@ impl Agent {
                 println!("[game] launcher disconnected");
                 self.log("launcher disconnected");
                 self.ready = false;
-                let vids: Vec<u16> = self.local_spawns.keys().copied().collect();
-                for vid in vids {
-                    let msg = AppMsg::Delete { vid }.encode();
+                let entities: Vec<(EntityId, u16)> = self
+                    .local_entities
+                    .iter()
+                    .map(|(vid, entity)| (*entity, *vid))
+                    .collect();
+                for (entity, vid) in entities {
+                    let msg = AppMsg::Delete { entity, vid }.encode();
                     self.node.broadcast_app(msg, Tier::LowFreq, true);
                 }
                 // Keep the local world across a launcher reconnect. The native
@@ -1698,7 +1712,7 @@ impl Agent {
                 } else {
                     web::push_log(&self.logs, format!("live game map: {map}"));
                 }
-                if new_name != old_name {
+                if old_name != "map" && new_name != old_name {
                     self.remotes.clear();
                     self.pending_positions.clear();
                     self.local_spawns.clear();
@@ -1908,6 +1922,14 @@ impl Agent {
                     self.next_vid = v.wrapping_add(1);
                     v
                 });
+                let entity = if let Some(entity) = self.local_entities.get(&vid).copied() {
+                    entity
+                } else {
+                    let entity = EntityId::from_parts(&self.node.local_id(), self.next_entity);
+                    self.next_entity = self.next_entity.wrapping_add(1);
+                    self.local_entities.insert(vid, entity);
+                    entity
+                };
                 let first_local = self.local_spawns.is_empty();
                 let is_ai = self.cfg.ai_traffic && !first_local;
                 if !is_ai {
@@ -1944,6 +1966,7 @@ impl Agent {
                     let msg = AppMsg::Spawn {
                         name,
                         role,
+                        entity,
                         vid,
                         car,
                     }
@@ -1954,10 +1977,19 @@ impl Agent {
             }
             b'd' => {
                 if let Some(vid) = beam::parse_delete(text) {
+                    let entity = self.local_entities.remove(&vid);
+                    let is_ai = self.traffic_vids.remove(&vid);
                     self.local_spawns.remove(&vid);
                     self.local_positions.remove(&vid);
-                    let msg = AppMsg::Delete { vid }.encode();
-                    self.node.broadcast_app(msg, Tier::LowFreq, true);
+                    if is_ai {
+                        if let Some(relay) = self.traffic_relay.as_mut() {
+                            let _ = relay.push_delete(vid);
+                        }
+                    } else if let Some(entity) = entity {
+                        let msg = AppMsg::Delete { entity, vid }.encode();
+                        self.node.broadcast_app(msg, Tier::LowFreq, true);
+                    }
+                    self.traffic_count = self.traffic_vids.len();
                     self.publish_positions();
                 }
             }
@@ -2241,6 +2273,9 @@ impl Agent {
     }
 
     fn handle_remote_app(&mut self, owner: PeerId, msg: AppMsg) {
+        if self.cfg.verbose {
+            println!("[p2p] app from {owner}: {msg:?}");
+        }
         if !self.remote_world_enabled {
             return;
         }
@@ -2299,37 +2334,48 @@ impl Agent {
                     player.role = beam::sanitize_role(&role);
                     player.visible = true;
                     for spawn in &spawns {
-                        let vehicle = player.vehicles.entry(spawn.vid).or_insert(RemoteVehicle {
-                            car: None,
-                            position: None,
-                            injected: false,
-                        });
+                        let vehicle =
+                            player
+                                .vehicles
+                                .entry(spawn.entity)
+                                .or_insert(RemoteVehicle {
+                                    entity: spawn.entity,
+                                    vid: spawn.vid,
+                                    car: None,
+                                    position: None,
+                                    injected: false,
+                                });
+                        vehicle.vid = spawn.vid;
                         if vehicle.car.as_deref() != Some(spawn.car.as_str()) {
                             vehicle.car = Some(spawn.car.clone());
                             vehicle.injected = false;
                         }
                     }
                     for pos in &positions {
-                        let vehicle = player.vehicles.entry(pos.vid).or_insert(RemoteVehicle {
+                        let vehicle = player.vehicles.entry(pos.entity).or_insert(RemoteVehicle {
+                            entity: pos.entity,
+                            vid: pos.vid,
                             car: None,
                             position: None,
                             injected: false,
                         });
+                        vehicle.vid = pos.vid;
                         vehicle.position = Some(pos.json.clone());
                     }
                 }
                 self.announce_remote(owner);
                 for spawn in &spawns {
-                    self.inject_remote_spawn(owner, spawn.vid);
+                    self.inject_remote_spawn(owner, spawn.entity);
                 }
                 for pos in &positions {
-                    self.inject_remote_position(owner, pos.vid);
+                    self.inject_remote_position(owner, pos.entity);
                 }
                 self.send_player_list();
             }
             AppMsg::Spawn {
                 name,
                 role,
+                entity,
                 vid,
                 car,
             } => {
@@ -2344,25 +2390,28 @@ impl Agent {
                     player.name = beam::sanitize_name(&name);
                     player.role = beam::sanitize_role(&role);
                     player.visible = true;
-                    let vehicle = player.vehicles.entry(vid).or_insert(RemoteVehicle {
+                    let vehicle = player.vehicles.entry(entity).or_insert(RemoteVehicle {
+                        entity,
+                        vid,
                         car: None,
                         position: None,
                         injected: false,
                     });
+                    vehicle.vid = vid;
                     if vehicle.car.as_deref() != Some(car.as_str()) {
                         vehicle.car = Some(car);
                         vehicle.injected = false;
                     }
                 }
                 self.announce_remote(owner);
-                self.inject_remote_spawn(owner, vid);
+                self.inject_remote_spawn(owner, entity);
                 self.send_player_list();
             }
-            AppMsg::Delete { vid } => {
+            AppMsg::Delete { entity, vid } => {
                 let deleted = self
                     .remotes
                     .get_mut(&owner)
-                    .and_then(|p| p.vehicles.remove(&vid))
+                    .and_then(|p| p.vehicles.remove(&entity))
                     .map(|v| v.injected)
                     .unwrap_or(false);
                 if deleted {
@@ -2370,7 +2419,7 @@ impl Agent {
                         send_game_text(&self.shared, &beam::format_delete(pid, vid));
                     }
                 }
-                self.pending_positions.remove(&(owner, vid));
+                self.pending_positions.remove(&(owner, entity));
                 self.enforce_render_cap();
             }
             AppMsg::Control { code, vid, data } => {
@@ -2378,19 +2427,35 @@ impl Agent {
                     if let Some(vehicle) = self
                         .remotes
                         .get_mut(&owner)
-                        .and_then(|p| p.vehicles.get_mut(&vid))
+                        .and_then(|p| p.vehicles.values_mut().find(|vehicle| vehicle.vid == vid))
                     {
                         vehicle.car = Some(data.clone());
                     }
                 }
-                if self.remote_vehicle_injected(owner, vid) {
+                let entity = self
+                    .remotes
+                    .get(&owner)
+                    .and_then(|p| p.vehicles.values().find(|v| v.vid == vid))
+                    .map(|v| v.entity);
+                if entity
+                    .map(|e| self.remote_vehicle_injected(owner, e))
+                    .unwrap_or(false)
+                {
                     if let Some(pid) = self.remotes.get(&owner).map(|p| p.pid) {
                         send_game_text(&self.shared, &beam::format_control(code, pid, vid, &data));
                     }
                 }
             }
             AppMsg::Camera { vid } => {
-                if self.remote_vehicle_injected(owner, vid) {
+                let entity = self
+                    .remotes
+                    .get(&owner)
+                    .and_then(|p| p.vehicles.values().find(|v| v.vid == vid))
+                    .map(|v| v.entity);
+                if entity
+                    .map(|e| self.remote_vehicle_injected(owner, e))
+                    .unwrap_or(false)
+                {
                     if let Some(pid) = self.remotes.get(&owner).map(|p| p.pid) {
                         send_game_text(&self.shared, &beam::format_camera(pid, vid));
                     }
@@ -2449,14 +2514,20 @@ impl Agent {
         for entry in entries {
             {
                 let player = self.ensure_remote(owner);
-                let vehicle = player.vehicles.entry(entry.vid).or_insert(RemoteVehicle {
-                    car: None,
-                    position: None,
-                    injected: false,
-                });
+                let vehicle = player
+                    .vehicles
+                    .entry(entry.entity)
+                    .or_insert(RemoteVehicle {
+                        entity: entry.entity,
+                        vid: entry.vid,
+                        car: None,
+                        position: None,
+                        injected: false,
+                    });
+                vehicle.vid = entry.vid;
                 vehicle.position = Some(entry.json);
             }
-            self.inject_remote_position(owner, entry.vid);
+            self.inject_remote_position(owner, entry.entity);
         }
     }
 
@@ -2501,21 +2572,22 @@ impl Agent {
         255
     }
 
-    fn remote_vehicle_injected(&self, owner: PeerId, vid: u16) -> bool {
+    fn remote_vehicle_injected(&self, owner: PeerId, entity: EntityId) -> bool {
         self.remotes
             .get(&owner)
-            .and_then(|p| p.vehicles.get(&vid))
+            .and_then(|p| p.vehicles.get(&entity))
             .map(|v| v.injected)
             .unwrap_or(false)
     }
 
-    fn inject_remote_spawn(&mut self, owner: PeerId, vid: u16) {
-        let (pid, name, role, car, injected) = match self.remotes.get(&owner) {
-            Some(player) => match player.vehicles.get(&vid) {
+    fn inject_remote_spawn(&mut self, owner: PeerId, entity: EntityId) {
+        let (pid, name, role, vid, car, injected) = match self.remotes.get(&owner) {
+            Some(player) => match player.vehicles.get(&entity) {
                 Some(vehicle) => (
                     player.pid,
                     player.name.clone(),
                     player.role.clone(),
+                    vehicle.vid,
                     vehicle.car.clone(),
                     vehicle.injected,
                 ),
@@ -2536,7 +2608,7 @@ impl Agent {
                 let too_close = self
                     .remotes
                     .get(&owner)
-                    .and_then(|player| player.vehicles.get(&vid))
+                    .and_then(|player| player.vehicles.get(&entity))
                     .and_then(|vehicle| self.remote_vehicle_distance(vehicle, local_position))
                     .map(|distance| distance < SPAWN_EXCLUSION_M)
                     .unwrap_or(false);
@@ -2551,18 +2623,23 @@ impl Agent {
             if let Some(vehicle) = self
                 .remotes
                 .get_mut(&owner)
-                .and_then(|p| p.vehicles.get_mut(&vid))
+                .and_then(|p| p.vehicles.get_mut(&entity))
             {
                 vehicle.injected = true;
             }
         }
-        self.inject_pending_position(owner, vid);
+        self.inject_pending_position(owner, entity);
     }
 
-    fn inject_remote_position(&mut self, owner: PeerId, vid: u16) {
-        let (pid, json, injected) = match self.remotes.get(&owner) {
-            Some(player) => match player.vehicles.get(&vid) {
-                Some(vehicle) => (player.pid, vehicle.position.clone(), vehicle.injected),
+    fn inject_remote_position(&mut self, owner: PeerId, entity: EntityId) {
+        let (pid, vid, json, injected) = match self.remotes.get(&owner) {
+            Some(player) => match player.vehicles.get(&entity) {
+                Some(vehicle) => (
+                    player.pid,
+                    vehicle.vid,
+                    vehicle.position.clone(),
+                    vehicle.injected,
+                ),
                 None => return,
             },
             None => return,
@@ -2574,13 +2651,21 @@ impl Agent {
         if injected {
             send_game_text(&self.shared, &beam::format_position(pid, vid, &json));
         } else {
-            self.pending_positions.insert((owner, vid), json);
+            self.pending_positions.insert((owner, entity), json);
         }
     }
 
-    fn inject_pending_position(&mut self, owner: PeerId, vid: u16) {
-        let json = match self.pending_positions.remove(&(owner, vid)) {
-            Some(json) => json,
+    fn inject_pending_position(&mut self, owner: PeerId, entity: EntityId) {
+        let (vid, json) = match self.pending_positions.remove(&(owner, entity)) {
+            Some(json) => {
+                let vid = self
+                    .remotes
+                    .get(&owner)
+                    .and_then(|p| p.vehicles.get(&entity))
+                    .map(|v| v.vid)
+                    .unwrap_or(0);
+                (vid, json)
+            }
             None => return,
         };
         if let Some(pid) = self.remotes.get(&owner).map(|p| p.pid) {
@@ -2589,13 +2674,13 @@ impl Agent {
     }
 
     fn inject_remote_player(&mut self, owner: &PeerId) {
-        let vehicles: Vec<u16> = match self.remotes.get(owner) {
+        let entities: Vec<EntityId> = match self.remotes.get(owner) {
             Some(player) if player.visible => player.vehicles.keys().copied().collect(),
             _ => return,
         };
-        for vid in vehicles {
-            self.inject_remote_spawn(*owner, vid);
-            self.inject_remote_position(*owner, vid);
+        for entity in entities {
+            self.inject_remote_spawn(*owner, entity);
+            self.inject_remote_position(*owner, entity);
         }
     }
 
@@ -2740,12 +2825,12 @@ impl Agent {
             return;
         }
         let gossip = self.node.download_radii().gossip;
-        let mut candidates: Vec<(f32, PeerId, u16, u8)> = Vec::new();
+        let mut candidates: Vec<(f32, PeerId, EntityId, u8)> = Vec::new();
         for (owner, player) in &self.remotes {
             if !player.visible {
                 continue;
             }
-            for (vid, vehicle) in &player.vehicles {
+            for (entity, vehicle) in &player.vehicles {
                 if vehicle.car.is_none() {
                     continue;
                 }
@@ -2765,18 +2850,18 @@ impl Agent {
                     // already-present car is not removed from under us.
                     _ => continue,
                 };
-                candidates.push((distance, *owner, *vid, player.pid));
+                candidates.push((distance, *owner, *entity, player.pid));
             }
         }
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
-        let chosen: std::collections::HashSet<(PeerId, u16)> = candidates
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let chosen: std::collections::HashSet<(PeerId, EntityId)> = candidates
             .iter()
             .take(cap)
-            .map(|(_, owner, vid, _)| (*owner, *vid))
+            .map(|(_, owner, entity, _)| (*owner, *entity))
             .collect();
 
         // Remove cars that fell outside the nearest set.
-        let injected: Vec<(PeerId, u16, u8)> = self
+        let injected: Vec<(PeerId, EntityId, u16, u8)> = self
             .remotes
             .iter()
             .flat_map(|(owner, player)| {
@@ -2784,29 +2869,29 @@ impl Agent {
                     .vehicles
                     .iter()
                     .filter(|(_, vehicle)| vehicle.injected)
-                    .map(move |(vid, _)| (*owner, *vid, player.pid))
+                    .map(move |(entity, vehicle)| (*owner, *entity, vehicle.vid, player.pid))
             })
             .collect();
-        for (owner, vid, pid) in injected {
-            if chosen.contains(&(owner, vid)) {
+        for (owner, entity, vid, pid) in injected {
+            if chosen.contains(&(owner, entity)) {
                 continue;
             }
             send_game_text(&self.shared, &beam::format_delete(pid, vid));
             if let Some(vehicle) = self
                 .remotes
                 .get_mut(&owner)
-                .and_then(|player| player.vehicles.get_mut(&vid))
+                .and_then(|player| player.vehicles.get_mut(&entity))
             {
                 vehicle.injected = false;
             }
         }
 
         // Spawn the nearest cars that are not in the game yet.
-        for (_, owner, vid, _) in candidates {
+        for (_, owner, entity, _) in candidates {
             if self.rendered_cars() >= cap {
                 break;
             }
-            self.inject_remote_spawn(owner, vid);
+            self.inject_remote_spawn(owner, entity);
         }
     }
 
@@ -2825,13 +2910,13 @@ impl Agent {
                 player.pid,
                 player
                     .vehicles
-                    .iter()
-                    .map(|(vid, vehicle)| (*vid, vehicle.injected))
+                    .values()
+                    .map(|vehicle| (vehicle.entity, vehicle.vid, vehicle.injected))
                     .collect::<Vec<_>>(),
             )
         });
         if let Some((pid, vehicles)) = snapshot {
-            for (vid, injected) in vehicles {
+            for (_entity, vid, injected) in vehicles {
                 if injected {
                     send_game_text(&self.shared, &beam::format_delete(pid, vid));
                 }
@@ -2887,9 +2972,13 @@ impl Agent {
             .local_spawns
             .iter()
             .filter(|(vid, _)| !self.traffic_vids.contains(vid))
-            .map(|(vid, car)| VehicleSpawn {
-                vid: *vid,
-                car: car.clone(),
+            .filter_map(|(vid, car)| {
+                let entity = *self.local_entities.get(vid)?;
+                Some(VehicleSpawn {
+                    entity,
+                    vid: *vid,
+                    car: car.clone(),
+                })
             })
             .collect();
         spawns.sort_by_key(|s| s.vid);
@@ -2897,9 +2986,13 @@ impl Agent {
             .local_positions
             .iter()
             .filter(|(vid, _)| !self.traffic_vids.contains(vid))
-            .map(|(vid, json)| PositionState {
-                vid: *vid,
-                json: json.clone(),
+            .filter_map(|(vid, json)| {
+                let entity = *self.local_entities.get(vid)?;
+                Some(PositionState {
+                    entity,
+                    vid: *vid,
+                    json: json.clone(),
+                })
             })
             .collect();
         positions.sort_by_key(|p| p.vid);
@@ -2920,9 +3013,13 @@ impl Agent {
             .local_positions
             .iter()
             .filter(|(vid, _)| !self.traffic_vids.contains(vid))
-            .map(|(vid, json)| PositionState {
-                vid: *vid,
-                json: json.clone(),
+            .filter_map(|(vid, json)| {
+                let entity = *self.local_entities.get(vid)?;
+                Some(PositionState {
+                    entity,
+                    vid: *vid,
+                    json: json.clone(),
+                })
             })
             .collect();
         entries.sort_by_key(|p| p.vid);
@@ -3381,10 +3478,14 @@ fn find_beamng_game() -> Option<std::path::PathBuf> {
     {
         for var in ["PROGRAMFILES(X86)", "PROGRAMFILES"] {
             if let Some(base) = std::env::var_os(var) {
+                let base = std::path::PathBuf::from(base);
                 candidates.push(
-                    std::path::PathBuf::from(base)
-                        .join("Steam/steamapps/common/BeamNG.drive/Bin64/BeamNG.drive.x64.exe"),
+                    base.join("Steam/steamapps/common/BeamNG.drive/Bin64/BeamNG.drive.x64.exe"),
                 );
+                // Standalone BeamNG install (non-Steam) used on the Windows
+                // test machine.
+                candidates.push(base.join("BeamNG.drive/BeamNG.drive.exe"));
+                candidates.push(base.join("BeamNG.drive/Bin64/BeamNG.drive.x64.exe"));
             }
         }
     }
