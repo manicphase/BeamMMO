@@ -1983,6 +1983,22 @@ impl Agent {
                     .encode();
                     self.node.broadcast_app(msg, Tier::LowFreq, true);
                     self.publish_positions();
+
+                    // The local car now exists in the game. Replay the known
+                    // remote world so remote vehicles are created in the level
+                    // after the local player's spawn, not only at game-ready
+                    // time (which can happen while the main menu is still up).
+                    let owners: Vec<PeerId> = self.remotes.keys().copied().collect();
+                    for owner in owners {
+                        self.inject_remote_player(&owner);
+                    }
+                    for peer in self.node.peers() {
+                        if peer.active {
+                            self.node
+                                .send_app(peer.id, AppMsg::RequestSnapshot.encode());
+                        }
+                    }
+                    self.enforce_render_cap();
                 }
             }
             b'd' => {
