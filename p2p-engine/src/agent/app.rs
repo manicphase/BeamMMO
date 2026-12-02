@@ -45,6 +45,9 @@ pub struct VehicleSpawn {
 pub struct PositionState {
     pub entity: EntityId,
     pub vid: u16,
+    /// Monotonic per-entity sequence. Every position payload is absolute; the
+    /// sequence only lets receivers drop late/out-of-order frames.
+    pub seq: u64,
     pub json: String,
 }
 
@@ -142,6 +145,7 @@ impl AppMsg {
                 for p in positions {
                     w.fixed(p.entity.as_bytes());
                     w.u16(p.vid);
+                    w.u64(p.seq);
                     w.string(&p.json);
                 }
             }
@@ -191,6 +195,7 @@ impl AppMsg {
                 for p in entries {
                     w.fixed(p.entity.as_bytes());
                     w.u16(p.vid);
+                    w.u64(p.seq);
                     w.string(&p.json);
                 }
             }
@@ -247,6 +252,7 @@ impl AppMsg {
                     positions.push(PositionState {
                         entity: EntityId::from_bytes(entity),
                         vid: r.u16()?,
+                        seq: r.u64()?,
                         json: r.string()?,
                     });
                 }
@@ -304,6 +310,7 @@ impl AppMsg {
                     entries.push(PositionState {
                         entity: EntityId::from_bytes(entity),
                         vid: r.u16()?,
+                        seq: r.u64()?,
                         json: r.string()?,
                     });
                 }
@@ -350,6 +357,10 @@ impl Writer {
     fn u16(&mut self, v: u16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
+
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
     fn u16_len(&mut self, v: usize) {
         self.u16(v.min(u16::MAX as usize) as u16);
     }
@@ -389,6 +400,12 @@ impl<'a> Reader<'a> {
         let b = self.take(2)?;
         Some(u16::from_le_bytes([b[0], b[1]]))
     }
+    fn u64(&mut self) -> Option<u64> {
+        let b = self.take(8)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
     fn string(&mut self) -> Option<String> {
         let b = self.take(4)?;
         let n = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
@@ -423,6 +440,7 @@ mod tests {
                 positions: vec![PositionState {
                     entity: EntityId::from_parts(&target, 1),
                     vid: 3,
+                    seq: 1,
                     json: "{\"pos\":[1,2,3]}".into(),
                 }],
             },
@@ -455,6 +473,7 @@ mod tests {
                 entries: vec![PositionState {
                     entity: EntityId::from_parts(&target, 2),
                     vid: 3,
+                    seq: 1,
                     json: "{}".into(),
                 }],
             },

@@ -64,6 +64,7 @@ struct RemoteVehicle {
     vid: u16,
     car: Option<String>,
     position: Option<String>,
+    last_seq: u64,
     injected: bool,
 }
 
@@ -323,8 +324,10 @@ struct Agent {
     node: Node,
     local_spawns: HashMap<u16, String>,
     local_positions: HashMap<u16, String>,
+    local_position_seq: HashMap<u16, u64>,
     local_entities: HashMap<u16, EntityId>,
     next_entity: u64,
+    next_position_seq: u64,
     remotes: HashMap<PeerId, RemotePlayer>,
     pending_positions: HashMap<(PeerId, EntityId), String>,
     next_pid: u8,
@@ -828,8 +831,10 @@ impl Agent {
             node,
             local_spawns: HashMap::new(),
             local_positions: HashMap::new(),
+            local_position_seq: HashMap::new(),
             local_entities: HashMap::new(),
             next_entity: 0,
+            next_position_seq: 0,
             remotes: HashMap::new(),
             pending_positions: HashMap::new(),
             next_pid: 1,
@@ -1700,6 +1705,7 @@ impl Agent {
                     self.remotes.clear();
                     self.local_spawns.clear();
                     self.local_positions.clear();
+                    self.local_position_seq.clear();
                     // Never restart the whole agent while the player is in
                     // the game: that closes the game-facing socket and is the
                     // reconnect failure seen on map changes. The configured key
@@ -1717,6 +1723,7 @@ impl Agent {
                     self.pending_positions.clear();
                     self.local_spawns.clear();
                     self.local_positions.clear();
+                    self.local_position_seq.clear();
                     self.remote_world_enabled = false;
                     match self.swap_swarm() {
                         Ok(()) => {
@@ -1981,6 +1988,7 @@ impl Agent {
                     let is_ai = self.traffic_vids.remove(&vid);
                     self.local_spawns.remove(&vid);
                     self.local_positions.remove(&vid);
+                    self.local_position_seq.remove(&vid);
                     if is_ai {
                         if let Some(relay) = self.traffic_relay.as_mut() {
                             let _ = relay.push_delete(vid);
@@ -2349,6 +2357,7 @@ impl Agent {
                                     vid: spawn.vid,
                                     car: None,
                                     position: None,
+                                    last_seq: 0,
                                     injected: false,
                                 });
                         vehicle.vid = spawn.vid;
@@ -2363,10 +2372,14 @@ impl Agent {
                             vid: pos.vid,
                             car: None,
                             position: None,
+                            last_seq: 0,
                             injected: false,
                         });
                         vehicle.vid = pos.vid;
-                        vehicle.position = Some(pos.json.clone());
+                        if pos.seq >= vehicle.last_seq {
+                            vehicle.last_seq = pos.seq;
+                            vehicle.position = Some(pos.json.clone());
+                        }
                     }
                 }
                 self.announce_remote(owner);
@@ -2401,6 +2414,7 @@ impl Agent {
                         vid,
                         car: None,
                         position: None,
+                        last_seq: 0,
                         injected: false,
                     });
                     vehicle.vid = vid;
@@ -2530,10 +2544,14 @@ impl Agent {
                         vid: entry.vid,
                         car: None,
                         position: None,
+                        last_seq: 0,
                         injected: false,
                     });
                 vehicle.vid = entry.vid;
-                vehicle.position = Some(entry.json);
+                if entry.seq >= vehicle.last_seq {
+                    vehicle.last_seq = entry.seq;
+                    vehicle.position = Some(entry.json);
+                }
             }
             self.inject_remote_position(owner, entry.entity);
         }
@@ -2999,6 +3017,7 @@ impl Agent {
                 Some(PositionState {
                     entity,
                     vid: *vid,
+                    seq: *self.local_position_seq.get(vid).unwrap_or(&0),
                     json: json.clone(),
                 })
             })
@@ -3026,6 +3045,7 @@ impl Agent {
                 Some(PositionState {
                     entity,
                     vid: *vid,
+                    seq: *self.local_position_seq.get(vid).unwrap_or(&0),
                     json: json.clone(),
                 })
             })
