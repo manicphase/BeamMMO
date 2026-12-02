@@ -74,6 +74,7 @@ struct RemotePlayer {
     role: String,
     visible: bool,
     announced: bool,
+    last_spawn_at: u64,
     vehicles: HashMap<EntityId, RemoteVehicle>,
 }
 
@@ -323,6 +324,8 @@ struct Agent {
     rx: Receiver<GameEvent>,
     node: Node,
     local_spawns: HashMap<u16, String>,
+    local_player_spawned: bool,
+    local_player_vid: Option<u16>,
     local_positions: HashMap<u16, String>,
     local_position_seq: HashMap<u16, u64>,
     local_entities: HashMap<u16, EntityId>,
@@ -831,6 +834,8 @@ impl Agent {
             rx,
             node,
             local_spawns: HashMap::new(),
+            local_player_spawned: false,
+            local_player_vid: None,
             local_positions: HashMap::new(),
             local_position_seq: HashMap::new(),
             local_entities: HashMap::new(),
@@ -1722,6 +1727,8 @@ impl Agent {
                     self.traffic_count = 0;
                     self.remotes.clear();
                     self.local_spawns.clear();
+                    self.local_player_spawned = false;
+                    self.local_player_vid = None;
                     self.local_positions.clear();
                     self.local_position_seq.clear();
                     // Never restart the whole agent while the player is in
@@ -1740,6 +1747,8 @@ impl Agent {
                     self.remotes.clear();
                     self.pending_positions.clear();
                     self.local_spawns.clear();
+                    self.local_player_spawned = false;
+                    self.local_player_vid = None;
                     self.local_positions.clear();
                     self.local_position_seq.clear();
                     self.remote_world_enabled = false;
@@ -1961,6 +1970,10 @@ impl Agent {
                 let first_local = self.local_spawns.is_empty();
                 let is_ai = self.cfg.ai_traffic && !first_local;
                 if !is_ai {
+                    self.local_player_spawned = true;
+                    self.local_player_vid = Some(vid);
+                }
+                if !is_ai {
                     if let Some(pos) = beam::extract_pos(&car) {
                         if traffic_position_valid(&pos) {
                             self.node.set_position(Vec3::new(pos[0], pos[1], pos[2]));
@@ -2023,6 +2036,10 @@ impl Agent {
                 if let Some(vid) = beam::parse_delete(text) {
                     let entity = self.local_entities.remove(&vid);
                     let is_ai = self.traffic_vids.remove(&vid);
+                    if self.local_player_vid == Some(vid) {
+                        self.local_player_spawned = false;
+                        self.local_player_vid = None;
+                    }
                     self.local_spawns.remove(&vid);
                     self.local_positions.remove(&vid);
                     self.local_position_seq.remove(&vid);
@@ -2168,13 +2185,19 @@ impl Agent {
             if let Some(player) = self.remotes.get_mut(&id) {
                 player.visible = true;
             }
-            self.node.send_app(id, AppMsg::RequestSnapshot.encode());
+            let ok = self.node.send_app(id, AppMsg::RequestSnapshot.encode());
+            if self.cfg.verbose {
+                println!("[debug] request snapshot to {id}: {ok}");
+            }
         } else {
             self.remove_remote(id, false);
         }
         if send_data || peer.active {
             let snapshot = self.build_snapshot();
-            self.node.send_app(id, snapshot);
+            let ok = self.node.send_app(id, snapshot);
+            if self.cfg.verbose {
+                println!("[debug] send snapshot to {id}: {ok}");
+            }
         }
         self.send_player_list();
     }
@@ -2307,6 +2330,13 @@ impl Agent {
                 self.send_player_list();
             }
             NodeEvent::AppReceived { owner, payload, .. } => {
+                if self.cfg.verbose {
+                    println!(
+                        "[p2p] raw app from {owner} bytes={} decoded={}",
+                        payload.len(),
+                        AppMsg::decode(&payload).is_some()
+                    );
+                }
                 if let Some(msg) = AppMsg::decode(&payload) {
                     self.handle_remote_app(owner, msg);
                 }
@@ -2380,10 +2410,12 @@ impl Agent {
                     return;
                 }
                 {
+                    let now = self.now;
                     let player = self.ensure_remote(owner);
                     player.name = beam::sanitize_name(&name);
                     player.role = beam::sanitize_role(&role);
                     player.visible = true;
+                    player.last_spawn_at = now;
                     for spawn in &spawns {
                         let vehicle =
                             player
@@ -2442,10 +2474,12 @@ impl Agent {
                     println!("[p2p] spawn from {owner} vid={vid}");
                 }
                 {
+                    let now = self.now;
                     let player = self.ensure_remote(owner);
                     player.name = beam::sanitize_name(&name);
                     player.role = beam::sanitize_role(&role);
                     player.visible = true;
+                    player.last_spawn_at = now;
                     let vehicle = player.vehicles.entry(entity).or_insert(RemoteVehicle {
                         entity,
                         vid,
@@ -2465,6 +2499,17 @@ impl Agent {
                 self.send_player_list();
             }
             AppMsg::Delete { entity, vid } => {
+                // Ignore a delete that races a just-received snapshot/spawn.
+                // Disconnect cleanup uses remove_remote_with_name and is not
+                // subject to this grace period.
+                if self
+                    .remotes
+                    .get(&owner)
+                    .map(|p| self.now.saturating_sub(p.last_spawn_at) < 2_000)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 let deleted = self
                     .remotes
                     .get_mut(&owner)
@@ -2610,6 +2655,7 @@ impl Agent {
                     role: "USER".to_string(),
                     visible: false,
                     announced: false,
+                    last_spawn_at: 0,
                     vehicles: HashMap::new(),
                 },
             );
@@ -2663,6 +2709,19 @@ impl Agent {
             None => return,
         };
         if !injected {
+            // The local game can receive remote snapshots while the level and
+            // local player are still initialising. Sending Os then creates a
+            // car BeamNG later discards, while leaving `injected` stale.
+            if !self.local_player_spawned {
+                if let Some(vehicle) = self
+                    .remotes
+                    .get_mut(&owner)
+                    .and_then(|p| p.vehicles.get_mut(&entity))
+                {
+                    vehicle.injected = false;
+                }
+                return;
+            }
             if self.max_render_cars > 0 && self.rendered_cars() >= self.max_render_cars as usize {
                 return;
             }
@@ -3216,6 +3275,18 @@ fn handle_launcher(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Resul
             None => continue,
         };
         if decompressed.is_empty() {
+            continue;
+        }
+        // Binary time sync is answered on the launcher TCP stream directly;
+        // routing it through the agent event loop can miss it when the game
+        // connection is still being brought up.
+        if decompressed[0] == b't' {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let response = beam::format_time_response(&decompressed, now);
+            write_frame(&mut stream, &response)?;
             continue;
         }
         if shared.tx.send(GameEvent::Packet(decompressed)).is_err() {
