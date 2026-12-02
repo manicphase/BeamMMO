@@ -360,6 +360,7 @@ struct Agent {
     beammp_proc: Option<std::process::Child>,
     max_render_cars: u32,
     next_render_rebalance: u64,
+    next_world_resync: u64,
     last_game_packet_ms: u64,
     game_packets: u32,
     game_packet_window_ms: u64,
@@ -863,6 +864,7 @@ impl Agent {
             beammp_proc: None,
             max_render_cars,
             next_render_rebalance: 0,
+            next_world_resync: 0,
             last_game_packet_ms: 0,
             game_packets: 0,
             game_packet_window_ms: 0,
@@ -1114,6 +1116,22 @@ impl Agent {
                 self.next_render_rebalance = self.now + 2_000;
                 self.auto_adjust_render();
                 self.enforce_render_cap();
+            }
+            if self.now >= self.next_world_resync {
+                self.next_world_resync = self.now + 5_000;
+                if !self.local_spawns.is_empty() {
+                    let peers: Vec<PeerId> = self
+                        .node
+                        .peers()
+                        .into_iter()
+                        .filter(|peer| peer.active)
+                        .map(|peer| peer.id)
+                        .collect();
+                    for peer in peers {
+                        let snapshot = self.build_snapshot();
+                        self.node.send_app(peer, snapshot);
+                    }
+                }
             }
             if let Some((key, map)) = self.pending_restart.take() {
                 self.restart_with_session(&key, &map);
