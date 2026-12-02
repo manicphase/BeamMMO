@@ -1970,7 +1970,12 @@ impl Agent {
                     entity
                 };
                 let first_local = self.local_spawns.is_empty();
-                let is_ai = self.cfg.ai_traffic && !first_local;
+                // Only the first non-AI local vehicle is the player's published
+                // vehicle. Extra local objects (AI traffic or a stale native
+                // copy of a remote car) must not be published as WorkLaptop.
+                let duplicate_player_vehicle =
+                    self.local_player_vid.is_some() && self.local_player_vid != Some(vid);
+                let is_ai = (self.cfg.ai_traffic && !first_local) || duplicate_player_vehicle;
                 if !is_ai {
                     self.local_player_spawned = true;
                     self.local_player_vid = Some(vid);
@@ -2430,6 +2435,7 @@ impl Agent {
                 if self.cfg.host && name.trim().ends_with("(AI)") {
                     return;
                 }
+                let mut stale_remote: Vec<(EntityId, u16, bool)> = Vec::new();
                 {
                     let now = self.now;
                     let player = self.ensure_remote(owner);
@@ -2471,6 +2477,29 @@ impl Agent {
                             vehicle.position = Some(pos.json.clone());
                         }
                     }
+                    // A Snapshot is the sender's authoritative full local world.
+                    // Remove stale remote entities that are no longer in it;
+                    // otherwise a duplicate vehicle can survive forever.
+                    let live: std::collections::HashSet<EntityId> =
+                        spawns.iter().map(|s| s.entity).collect();
+                    let stale: Vec<(EntityId, u16, bool)> = player
+                        .vehicles
+                        .iter()
+                        .filter(|(entity, _)| !live.contains(entity))
+                        .map(|(entity, vehicle)| (*entity, vehicle.vid, vehicle.injected))
+                        .collect();
+                    for (entity, vid, injected) in stale {
+                        player.vehicles.remove(&entity);
+                        stale_remote.push((entity, vid, injected));
+                    }
+                }
+                for (entity, vid, injected) in stale_remote {
+                    if injected {
+                        if let Some(pid) = self.remotes.get(&owner).map(|p| p.pid) {
+                            send_game_text(&self.shared, &beam::format_delete(pid, vid));
+                        }
+                    }
+                    self.pending_positions.remove(&(owner, entity));
                 }
                 self.announce_remote(owner);
                 for spawn in &spawns {
