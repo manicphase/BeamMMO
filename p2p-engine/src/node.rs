@@ -2078,6 +2078,17 @@ impl Node {
 
     /// Send a reliable application message to one known peer.
     pub fn send_app(&mut self, to: PeerId, payload: Vec<u8>) -> bool {
+        self.send_app_with_reliability(to, payload, true)
+    }
+
+    /// Forward an app message while preserving whether it is state (reliable)
+    /// or per-tick input/telemetry (unreliable).
+    pub fn send_app_with_reliability(
+        &mut self,
+        to: PeerId,
+        payload: Vec<u8>,
+        reliable: bool,
+    ) -> bool {
         if !self.peers.contains_key(&to) {
             return false;
         }
@@ -2087,13 +2098,7 @@ impl Node {
             .map(|peer| peer.descriptor.endpoint.clone())
             .unwrap_or_default();
         let now = self.now;
-        let bytes = self.envelope_bytes(
-            now,
-            Body::App {
-                payload,
-                reliable: true,
-            },
-        );
+        let bytes = self.envelope_bytes(now, Body::App { payload, reliable });
         self.outbox.push(Outgoing {
             to: Some(to),
             addr,

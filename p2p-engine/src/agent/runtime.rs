@@ -2394,6 +2394,9 @@ impl Agent {
             return;
         }
         if self.cfg.host || self.cfg.seed_only {
+            // Controls/camera are per-tick input, not state. Forwarding them as
+            // reliable creates an O(N^2) retry backlog and causes input lag.
+            let reliable = !matches!(msg, AppMsg::Control { .. } | AppMsg::Camera { .. });
             let forwarded = AppMsg::Forward {
                 owner,
                 payload: msg.encode(),
@@ -2401,7 +2404,8 @@ impl Agent {
             .encode();
             for peer in self.node.peers() {
                 if peer.id != owner {
-                    self.node.send_app(peer.id, forwarded.clone());
+                    self.node
+                        .send_app_with_reliability(peer.id, forwarded.clone(), reliable);
                 }
             }
         }
