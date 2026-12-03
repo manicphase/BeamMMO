@@ -2396,7 +2396,9 @@ impl Agent {
         if self.cfg.host || self.cfg.seed_only {
             // Controls/camera are per-tick input, not state. Forwarding them as
             // reliable creates an O(N^2) retry backlog and causes input lag.
-            let reliable = !matches!(msg, AppMsg::Control { .. } | AppMsg::Camera { .. });
+            // Reverted: keep forwarded app messages reliable until absolute
+            // position keyframes are made reliable/forwarded independently.
+            let reliable = true;
             let forwarded = AppMsg::Forward {
                 owner,
                 payload: msg.encode(),
