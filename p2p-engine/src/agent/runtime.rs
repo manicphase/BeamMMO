@@ -364,6 +364,7 @@ struct Agent {
     max_render_cars: u32,
     next_render_rebalance: u64,
     next_world_resync: u64,
+    next_position_keyframe: u64,
     last_game_packet_ms: u64,
     game_packets: u32,
     game_packet_window_ms: u64,
@@ -874,6 +875,7 @@ impl Agent {
             max_render_cars,
             next_render_rebalance: 0,
             next_world_resync: 0,
+            next_position_keyframe: 0,
             last_game_packet_ms: 0,
             game_packets: 0,
             game_packet_window_ms: 0,
@@ -2396,9 +2398,9 @@ impl Agent {
         if self.cfg.host || self.cfg.seed_only {
             // Controls/camera are per-tick input, not state. Forwarding them as
             // reliable creates an O(N^2) retry backlog and causes input lag.
-            // Reverted: keep forwarded app messages reliable until absolute
-            // position keyframes are made reliable/forwarded independently.
-            let reliable = true;
+            // Per-tick input is lossy; absolute position keyframes below are
+            // reliable and are forwarded by this same relay.
+            let reliable = !matches!(msg, AppMsg::Control { .. } | AppMsg::Camera { .. });
             let forwarded = AppMsg::Forward {
                 owner,
                 payload: msg.encode(),
@@ -2583,6 +2585,9 @@ impl Agent {
                 }
                 self.pending_positions.remove(&(owner, entity));
                 self.enforce_render_cap();
+            }
+            AppMsg::Positions { entries } => {
+                self.handle_remote_positions(owner, entries);
             }
             AppMsg::Control { code, vid, data } => {
                 if &code == b"Oc" {
@@ -3207,8 +3212,19 @@ impl Agent {
             })
             .collect();
         entries.sort_by_key(|p| p.vid);
-        self.node
-            .publish_state(AppMsg::Positions { entries }.encode());
+        self.node.publish_state(
+            AppMsg::Positions {
+                entries: entries.clone(),
+            }
+            .encode(),
+        );
+        // Absolute keyframes are separate from lossy per-tick state. Four per
+        // second is enough to correct drift without recreating input backlog.
+        if self.now >= self.next_position_keyframe {
+            self.next_position_keyframe = self.now + 250;
+            self.node
+                .broadcast_app(AppMsg::Positions { entries }.encode(), Tier::LowFreq, true);
+        }
     }
 }
 
