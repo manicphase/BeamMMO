@@ -35,12 +35,13 @@ vehicle position packets into the local frame.
 - The agent sends no Anchor AppMsg in that case.
 - Raw BeamMMO position handling is unchanged for vanilla maps and old peers.
 
-## Remaining limitation
+## Remote spawns
 
-Remote vehicle **spawn** positions (`Os`) are still raw. Position packets are
-transformed by Earth, so the car should correct immediately, but a spawn far
-outside the local anchor is still a risk. `mpdefer`-style spawn deferral is the
-next improvement if that shows up.
+Remote `Os` spawn positions are transformed in the agent using WGS84
+ENU/ECEF geodesy (`p2p-engine/src/agent/geodesy.rs`) before BeamNG sees them.
+The spawn is deferred until both the sender's and receiver's anchors are known.
+Positions and rotations are transformed; if either anchor is absent, vanilla
+raw handling is used.
 
 ## Files
 
