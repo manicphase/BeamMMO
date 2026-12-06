@@ -1707,15 +1707,17 @@ impl Agent {
                 if let (Some(lat), Some(lon)) = (lat, lon) {
                     if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
                         let changed = self.local_anchor != Some((lat, lon));
+                        self.local_anchor = Some((lat, lon));
                         if changed {
-                            self.local_anchor = Some((lat, lon));
                             self.node.broadcast_app(
                                 AppMsg::Anchor { lat, lon }.encode(),
                                 Tier::LowFreq,
                                 true,
                             );
-                            self.send_earth_anchors();
                         }
+                        // Always refresh the local Earth handler: the game may
+                        // have reloaded since the anchor was first received.
+                        self.send_earth_anchors();
                     }
                 }
             }
@@ -2153,6 +2155,7 @@ impl Agent {
         self.local_entities.clear();
         self.local_player_spawned = false;
         self.local_player_vid = None;
+        self.local_anchor = None;
         self.pending_positions.clear();
         for player in self.remotes.values_mut() {
             for vehicle in player.vehicles.values_mut() {
@@ -2415,17 +2418,27 @@ impl Agent {
         };
         let mut map = serde_json::Map::new();
         let name = beam::sanitize_name(&self.cfg.name);
-        map.insert("0".to_string(), serde_json::json!({
-            "aLat": my_lat, "aLon": my_lon, "lat": my_lat, "lon": my_lon,
-            "name": name, "h": 0.0
-        }));
+        map.insert(
+            "0".to_string(),
+            serde_json::json!({
+                "aLat": my_lat, "aLon": my_lon, "lat": my_lat, "lon": my_lon,
+                "name": name, "h": 0.0
+            }),
+        );
         for player in self.remotes.values() {
-            if !player.visible { continue; }
-            let Some((lat, lon)) = player.anchor else { continue; };
-            map.insert(player.pid.to_string(), serde_json::json!({
-                "aLat": lat, "aLon": lon, "lat": lat, "lon": lon,
-                "name": player.name, "h": 0.0
-            }));
+            if !player.visible {
+                continue;
+            }
+            let Some((lat, lon)) = player.anchor else {
+                continue;
+            };
+            map.insert(
+                player.pid.to_string(),
+                serde_json::json!({
+                    "aLat": lat, "aLon": lon, "lat": lat, "lon": lon,
+                    "name": player.name, "h": 0.0
+                }),
+            );
         }
         if map.len() > 0 {
             let json = serde_json::Value::Object(map);
