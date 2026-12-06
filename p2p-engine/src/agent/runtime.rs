@@ -75,6 +75,7 @@ struct RemotePlayer {
     visible: bool,
     announced: bool,
     last_spawn_at: u64,
+    anchor: Option<(f64, f64)>,
     vehicles: HashMap<EntityId, RemoteVehicle>,
 }
 
@@ -328,6 +329,7 @@ struct Agent {
     local_player_vid: Option<u16>,
     local_positions: HashMap<u16, String>,
     local_position_seq: HashMap<u16, u64>,
+    local_anchor: Option<(f64, f64)>,
     local_entities: HashMap<u16, EntityId>,
     next_entity: u64,
     next_position_seq: u64,
@@ -843,6 +845,7 @@ impl Agent {
             local_player_vid: None,
             local_positions: HashMap::new(),
             local_position_seq: HashMap::new(),
+            local_anchor: None,
             local_entities: HashMap::new(),
             next_entity: 0,
             next_position_seq: 0,
@@ -1697,6 +1700,27 @@ impl Agent {
             self.ingest_traffic(json);
             return;
         }
+        if let Some(json) = text.strip_prefix("BMMAnchor:") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
+                let lat = value.get("lat").and_then(|v| v.as_f64());
+                let lon = value.get("lon").and_then(|v| v.as_f64());
+                if let (Some(lat), Some(lon)) = (lat, lon) {
+                    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+                        let changed = self.local_anchor != Some((lat, lon));
+                        if changed {
+                            self.local_anchor = Some((lat, lon));
+                            self.node.broadcast_app(
+                                AppMsg::Anchor { lat, lon }.encode(),
+                                Tier::LowFreq,
+                                true,
+                            );
+                            self.send_earth_anchors();
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if let Some(fps) = text.strip_prefix("BMMFPS:") {
             if let Ok(fps) = fps.trim().parse::<f32>() {
                 if fps.is_finite() && fps > 0.0 && fps <= 1000.0 {
@@ -2382,6 +2406,33 @@ impl Agent {
         }
     }
 
+    /// Relay the floating-origin anchors to BeamNG.Earth's existing
+    /// `bngeAnchors` client event. BeamMMO's player ids are local to each
+    /// agent, so the table is built with this agent's pids.
+    fn send_earth_anchors(&self) {
+        let Some((my_lat, my_lon)) = self.local_anchor else {
+            return;
+        };
+        let mut map = serde_json::Map::new();
+        let name = beam::sanitize_name(&self.cfg.name);
+        map.insert("0".to_string(), serde_json::json!({
+            "aLat": my_lat, "aLon": my_lon, "lat": my_lat, "lon": my_lon,
+            "name": name, "h": 0.0
+        }));
+        for player in self.remotes.values() {
+            if !player.visible { continue; }
+            let Some((lat, lon)) = player.anchor else { continue; };
+            map.insert(player.pid.to_string(), serde_json::json!({
+                "aLat": lat, "aLon": lon, "lat": lat, "lon": lon,
+                "name": player.name, "h": 0.0
+            }));
+        }
+        if map.len() > 0 {
+            let json = serde_json::Value::Object(map);
+            send_game_text(&self.shared, &format!("E:bngeAnchors:{json}"));
+        }
+    }
+
     fn handle_remote_app(&mut self, owner: PeerId, msg: AppMsg) {
         if self.cfg.verbose {
             println!("[p2p] app from {owner}: {msg:?}");
@@ -2433,6 +2484,13 @@ impl Agent {
                 self.announce_remote(owner);
                 if changed {
                     self.send_player_list();
+                }
+            }
+            AppMsg::Anchor { lat, lon } => {
+                if -90.0 <= lat && lat <= 90.0 && -180.0 <= lon && lon <= 180.0 {
+                    let player = self.ensure_remote(owner);
+                    player.anchor = Some((lat, lon));
+                    self.send_earth_anchors();
                 }
             }
             AppMsg::Snapshot {
@@ -2721,6 +2779,7 @@ impl Agent {
                     visible: false,
                     announced: false,
                     last_spawn_at: 0,
+                    anchor: None,
                     vehicles: HashMap::new(),
                 },
             );

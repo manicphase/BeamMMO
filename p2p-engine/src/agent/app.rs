@@ -107,6 +107,12 @@ pub enum AppMsg {
         target: PeerId,
         name: String,
     },
+    /// BeamNG.Earth floating-origin anchor for this agent's local world.
+    /// Vanilla BeamNG peers never send this, so their position path is unchanged.
+    Anchor {
+        lat: f64,
+        lon: f64,
+    },
     /// Ask a newly-activated peer to replay its world state.
     RequestSnapshot,
     /// Host-side relay of another peer's application message. The original
@@ -188,6 +194,11 @@ impl AppMsg {
                 w.u8(8);
                 w.string(name);
                 w.string(data);
+            }
+            AppMsg::Anchor { lat, lon } => {
+                w.u8(13);
+                w.u64(lat.to_bits());
+                w.u64(lon.to_bits());
             }
             AppMsg::Positions { entries } => {
                 w.u8(9);
@@ -336,6 +347,10 @@ impl AppMsg {
                     payload: r.take(n)?.to_vec(),
                 }
             }
+            13 => AppMsg::Anchor {
+                lat: f64::from_bits(r.u64()?),
+                lon: f64::from_bits(r.u64()?),
+            },
             _ => return None,
         })
     }
@@ -480,6 +495,10 @@ mod tests {
             AppMsg::Left {
                 target,
                 name: "A".into(),
+            },
+            AppMsg::Anchor {
+                lat: 51.5,
+                lon: -0.12,
             },
             AppMsg::RequestSnapshot,
         ];
