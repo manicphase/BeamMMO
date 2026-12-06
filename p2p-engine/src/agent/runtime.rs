@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::agent::app::{AppMsg, EntityId, PositionState, VehicleSpawn};
 use crate::agent::beam;
 use crate::agent::config::AgentConfig;
+use crate::agent::geodesy;
 use crate::agent::nat::{self, ForwardRequest, NatReport};
 use crate::agent::peers;
 use crate::agent::web::{self, Dashboard, PeerRow, RemoteRow, VehicleRow};
@@ -1718,6 +1719,10 @@ impl Agent {
                         // Always refresh the local Earth handler: the game may
                         // have reloaded since the anchor was first received.
                         self.send_earth_anchors();
+                        let owners: Vec<PeerId> = self.remotes.keys().copied().collect();
+                        for owner in owners {
+                            self.retry_remote_spawns(owner);
+                        }
                     }
                 }
             }
@@ -2504,6 +2509,7 @@ impl Agent {
                     let player = self.ensure_remote(owner);
                     player.anchor = Some((lat, lon));
                     self.send_earth_anchors();
+                    self.retry_remote_spawns(owner);
                 }
             }
             AppMsg::Snapshot {
@@ -2827,7 +2833,7 @@ impl Agent {
     }
 
     fn inject_remote_spawn(&mut self, owner: PeerId, entity: EntityId) {
-        let (pid, name, role, vid, car, injected) = match self.remotes.get(&owner) {
+        let (pid, name, role, vid, car, injected, remote_anchor) = match self.remotes.get(&owner) {
             Some(player) => match player.vehicles.get(&entity) {
                 Some(vehicle) => (
                     player.pid,
@@ -2836,6 +2842,7 @@ impl Agent {
                     vehicle.vid,
                     vehicle.car.clone(),
                     vehicle.injected,
+                    player.anchor,
                 ),
                 None => return,
             },
@@ -2846,6 +2853,22 @@ impl Agent {
             None => return,
         };
         if !injected {
+            // Earth sessions must not place a remote car with raw coordinates
+            // from another floating origin. Vanilla (no anchors) stays raw.
+            let anchor_pair = match (self.local_anchor, remote_anchor) {
+                (None, None) => None,
+                (Some(local), Some(remote)) => Some((remote, local)),
+                _ => {
+                    if let Some(vehicle) = self
+                        .remotes
+                        .get_mut(&owner)
+                        .and_then(|p| p.vehicles.get_mut(&entity))
+                    {
+                        vehicle.injected = false;
+                    }
+                    return;
+                }
+            };
             // The local game can receive remote snapshots while the level and
             // local player are still initialising. Sending Os then creates a
             // car BeamNG later discards, while leaving `injected` stale.
@@ -2875,9 +2898,15 @@ impl Agent {
                     return;
                 }
             }
+            let spawn_car = match anchor_pair {
+                Some(((rlat, rlon), (llat, llon))) => {
+                    geodesy::transform_spawn_car(&car, rlat, rlon, llat, llon).unwrap_or(car)
+                }
+                None => car,
+            };
             send_game_text(
                 &self.shared,
-                &beam::format_spawn(pid, &role, &name, vid, &car),
+                &beam::format_spawn(pid, &role, &name, vid, &spawn_car),
             );
             if let Some(vehicle) = self
                 .remotes
@@ -2888,6 +2917,18 @@ impl Agent {
             }
         }
         self.inject_pending_position(owner, entity);
+    }
+
+    fn retry_remote_spawns(&mut self, owner: PeerId) {
+        let entities: Vec<EntityId> = self
+            .remotes
+            .get(&owner)
+            .map(|p| p.vehicles.keys().copied().collect())
+            .unwrap_or_default();
+        for entity in entities {
+            self.inject_remote_spawn(owner, entity);
+        }
+        self.enforce_render_cap();
     }
 
     fn inject_remote_position(&mut self, owner: PeerId, entity: EntityId) {
