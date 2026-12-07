@@ -3076,7 +3076,8 @@ impl Agent {
     fn location_key_from_latlon(lat: f64, lon: f64) -> u64 {
         let n = (1u32 << 22) - 1;
         let x = (((lon + 180.0) / 360.0).clamp(0.0, 1.0) * n as f64) as u32;
-        let y = (((lat + 90.0) / 180.0).clamp(0.0, 1.0) * n as f64) as u32;
+        // North is the low half (bit 0), south is the high half (bit 1).
+        let y = (((90.0 - lat) / 180.0).clamp(0.0, 1.0) * n as f64) as u32;
         Self::location_key_cells(x, y)
     }
 
@@ -3084,7 +3085,8 @@ impl Agent {
         let offset = (1i64 << 21) as f64;
         let max = ((1i64 << 22) - 1) as f64;
         let cx = ((x as f64 / 10.0).floor() + offset).clamp(0.0, max) as u32;
-        let cy = ((y as f64 / 10.0).floor() + offset).clamp(0.0, max) as u32;
+        // BeamNG +y is north; invert so north remains quadtree bit 0.
+        let cy = ((-y as f64 / 10.0).floor() + offset).clamp(0.0, max) as u32;
         Self::location_key_cells(cx, cy)
     }
 
