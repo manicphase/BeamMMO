@@ -225,6 +225,17 @@ pub enum NodeEvent {
         position: Vec3,
         tier: Tier,
     },
+    DhtReceived {
+        peer: PeerId,
+        key: u64,
+        ttl: u8,
+        forwarded: usize,
+        terminal: bool,
+    },
+    DhtBootstrap {
+        peer: PeerId,
+        key: u64,
+    },
     FastPathEstablished {
         id: PeerId,
     },
@@ -579,7 +590,7 @@ impl Node {
 
     /// Announce our location key toward peers closest to it. No wire descriptor
     /// is changed; this is a routing hint used to bootstrap nearby peers.
-    pub fn announce_location(&mut self, key: u64) {
+    pub fn announce_location(&mut self, key: u64) -> usize {
         self.location_key = key;
         let now = self.now;
         let mut targets: Vec<(u64, PeerId, Endpoint)> = self
@@ -597,9 +608,10 @@ impl Node {
         targets.sort_by_key(|(distance, _, _)| *distance);
         targets.truncate(LOCATE_FANOUT);
         if targets.is_empty() {
-            return;
+            return 0;
         }
         let origin = self.local_descriptor(now);
+        let target_count = targets.len();
         self.locate_announcements += 1;
         self.last_locate_announce = now;
         for (_, id, endpoint) in targets {
@@ -616,6 +628,7 @@ impl Node {
                 now,
             );
         }
+        target_count
     }
 
     pub fn dht_stats(&self) -> DhtStats {
@@ -1374,9 +1387,12 @@ impl Node {
                     .collect();
                 closer.sort_by_key(|(distance, _, _)| *distance);
                 closer.truncate(LOCATE_FANOUT);
+                let mut forwarded_count = 0usize;
+                let mut terminal = false;
                 if ttl > 1 && !closer.is_empty() {
                     for (_, id, endpoint) in closer {
                         self.locate_forwarded += 1;
+                        forwarded_count += 1;
                         self.queue_control_band(
                             Some(id),
                             endpoint,
@@ -1389,12 +1405,23 @@ impl Node {
                             now,
                         );
                     }
-                } else if self.add_candidate(origin, now) {
-                    self.locate_bootstraps += 1;
-                    // We are the closest known peer: connect back to the
-                    // announcer so the location neighbourhood becomes real.
-                    self.queue_candidate_hellos(now);
+                } else {
+                    terminal = true;
+                    if self.add_candidate(origin, now) {
+                        self.locate_bootstraps += 1;
+                        events.push(NodeEvent::DhtBootstrap { peer: from, key });
+                        // We are the closest known peer: connect back to the
+                        // announcer so the location neighbourhood becomes real.
+                        self.queue_candidate_hellos(now);
+                    }
                 }
+                events.push(NodeEvent::DhtReceived {
+                    peer: from,
+                    key,
+                    ttl,
+                    forwarded: forwarded_count,
+                    terminal,
+                });
             }
             Body::Ping { nonce } => {
                 self.queue_control(Some(from), reply_addr, Body::Pong { nonce }, now);

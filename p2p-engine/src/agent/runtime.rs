@@ -1193,8 +1193,11 @@ impl Agent {
                 self.refresh_all_peer_node_positions();
                 if let Some(key) = self.local_location_key() {
                     self.node.set_location_key(key);
-                    self.node.announce_location(key);
+                    let sent = self.node.announce_location(key);
                     let b64 = Self::location_key_base64(key);
+                    if sent > 0 {
+                        self.log(format!("DHT announce {b64} -> {sent} closest peer(s)"));
+                    }
                     send_game_text(&self.shared, &format!("E:onBeamMMOSetLocation:{b64}"));
                 }
             }
@@ -2439,6 +2442,26 @@ impl Agent {
             }
             NodeEvent::Moved { id, .. } => {
                 self.refresh_peer_node_position(id);
+            }
+            NodeEvent::DhtReceived {
+                peer,
+                key,
+                ttl,
+                forwarded,
+                terminal,
+            } => {
+                let id = peer_hex(peer);
+                let b64 = Self::location_key_base64(key);
+                self.log(format!(
+                    "DHT Locate {} key={b64} ttl={ttl} forwarded={forwarded}{}",
+                    short_peer(&id),
+                    if terminal { " terminal" } else { "" }
+                ));
+            }
+            NodeEvent::DhtBootstrap { peer, key } => {
+                let id = peer_hex(peer);
+                let b64 = Self::location_key_base64(key);
+                self.log(format!("DHT bootstrap -> {} key={b64}", short_peer(&id)));
             }
             NodeEvent::RadiusChanged {
                 direction,
