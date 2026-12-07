@@ -139,6 +139,7 @@ pub struct PeerSnapshot {
     /// Observed/self-advertised P2P UDP endpoint, if any.
     pub udp_endpoint: Endpoint,
     pub last_heard_ms: u64,
+    pub location_key: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -162,6 +163,18 @@ pub struct NodeStats {
     pub bytes_dropped: u64,
     pub last_utilisation: f32,
     pub bucket_tokens: f32,
+}
+
+/// DHT location-routing observability.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DhtStats {
+    pub location_key: u64,
+    pub announcements: u64,
+    pub locate_messages: u64,
+    pub received: u64,
+    pub forwarded: u64,
+    pub bootstraps: u64,
+    pub last_announce_ms: u64,
 }
 
 /// Events surfaced to the game/application layer.
@@ -386,6 +399,12 @@ pub struct Node {
     config: NodeConfig,
     position: Vec3,
     location_key: u64,
+    locate_announcements: u64,
+    locate_messages: u64,
+    locate_received: u64,
+    locate_forwarded: u64,
+    locate_bootstraps: u64,
+    last_locate_announce: u64,
     upload_radii: DynamicRadii,
     download_radii: DynamicRadii,
     peers: HashMap<PeerId, PeerState>,
@@ -446,6 +465,12 @@ impl Node {
             config,
             position: Vec3::ZERO,
             location_key: 0,
+            locate_announcements: 0,
+            locate_messages: 0,
+            locate_received: 0,
+            locate_forwarded: 0,
+            locate_bootstraps: 0,
+            last_locate_announce: 0,
             upload_radii,
             download_radii,
             peers: HashMap::new(),
@@ -575,7 +600,10 @@ impl Node {
             return;
         }
         let origin = self.local_descriptor(now);
+        self.locate_announcements += 1;
+        self.last_locate_announce = now;
         for (_, id, endpoint) in targets {
+            self.locate_messages += 1;
             self.queue_control_band(
                 Some(id),
                 endpoint,
@@ -587,6 +615,18 @@ impl Node {
                 Some(Tier::Gossip),
                 now,
             );
+        }
+    }
+
+    pub fn dht_stats(&self) -> DhtStats {
+        DhtStats {
+            location_key: self.location_key,
+            announcements: self.locate_announcements,
+            locate_messages: self.locate_messages,
+            received: self.locate_received,
+            forwarded: self.locate_forwarded,
+            bootstraps: self.locate_bootstraps,
+            last_announce_ms: self.last_locate_announce,
         }
     }
 
@@ -735,6 +775,7 @@ impl Node {
                     .clone()
                     .unwrap_or_else(|| p.descriptor.udp_endpoint.clone()),
                 last_heard_ms: p.last_heard,
+                location_key: p.location_key,
             })
             .collect();
         out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
@@ -760,6 +801,7 @@ impl Node {
                 .clone()
                 .unwrap_or_else(|| p.descriptor.udp_endpoint.clone()),
             last_heard_ms: p.last_heard,
+            location_key: p.location_key,
         })
     }
 
@@ -1309,6 +1351,7 @@ impl Node {
                 if origin.id != from {
                     return;
                 }
+                self.locate_received += 1;
                 let my_distance = self.location_key ^ key;
                 let mut closer: Vec<(u64, PeerId, Endpoint)> = self
                     .peers
@@ -1333,6 +1376,7 @@ impl Node {
                 closer.truncate(LOCATE_FANOUT);
                 if ttl > 1 && !closer.is_empty() {
                     for (_, id, endpoint) in closer {
+                        self.locate_forwarded += 1;
                         self.queue_control_band(
                             Some(id),
                             endpoint,
@@ -1346,6 +1390,7 @@ impl Node {
                         );
                     }
                 } else if self.add_candidate(origin, now) {
+                    self.locate_bootstraps += 1;
                     // We are the closest known peer: connect back to the
                     // announcer so the location neighbourhood becomes real.
                     self.queue_candidate_hellos(now);

@@ -1035,6 +1035,25 @@ impl Agent {
             note,
         };
         dashboard.logs = web::recent_logs(&self.logs);
+        let dht_stats = self.node.dht_stats();
+        let dht_key = if dht_stats.location_key == 0 {
+            String::new()
+        } else {
+            Self::location_key_base64(dht_stats.location_key)
+        };
+        dashboard.dht = web::DhtInfo {
+            location_key: dht_key,
+            announcements: dht_stats.announcements,
+            locate_messages: dht_stats.locate_messages,
+            received: dht_stats.received,
+            forwarded: dht_stats.forwarded,
+            bootstraps: dht_stats.bootstraps,
+            last_announce_age_ms: if dht_stats.last_announce_ms == 0 {
+                0
+            } else {
+                self.now.saturating_sub(dht_stats.last_announce_ms)
+            },
+        };
         let local_position = self.local_game_position();
         dashboard.peers = self
             .node
@@ -1078,6 +1097,10 @@ impl Agent {
                         peer.position.z,
                     ]),
                     udp_endpoint: String::from_utf8_lossy(&peer.udp_endpoint).to_string(),
+                    location_key: peer
+                        .location_key
+                        .map(Self::location_key_base64)
+                        .unwrap_or_default(),
                 }
             })
             .collect();

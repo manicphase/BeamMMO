@@ -107,6 +107,7 @@ pub struct PeerRow {
     pub last_heard_age_s: u64,
     pub position: [f32; 3],
     pub udp_endpoint: String,
+    pub location_key: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,6 +126,17 @@ pub struct RemoteRow {
     pub visible: bool,
     pub vehicles: usize,
     pub rendered: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DhtInfo {
+    pub location_key: String,
+    pub announcements: u64,
+    pub locate_messages: u64,
+    pub received: u64,
+    pub forwarded: u64,
+    pub bootstraps: u64,
+    pub last_announce_age_ms: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -172,6 +184,7 @@ pub struct Dashboard {
     pub upload_bps: u32,
     pub download_bps: u32,
     pub bands: BandSnapshot,
+    pub dht: DhtInfo,
     pub peers: Vec<PeerRow>,
     pub locals: Vec<VehicleRow>,
     pub remotes: Vec<RemoteRow>,
@@ -282,6 +295,17 @@ impl Dashboard {
             escape_json(&self.cache_path),
             self.cache_loaded
         ));
+        let dht = &self.dht;
+        out.push_str(&format!(
+            "\"dht\":{{\"location_key\":\"{}\",\"announcements\":{},\"locate_messages\":{},\"received\":{},\"forwarded\":{},\"bootstraps\":{},\"last_announce_age_ms\":{}}},",
+            escape_json(&dht.location_key),
+            dht.announcements,
+            dht.locate_messages,
+            dht.received,
+            dht.forwarded,
+            dht.bootstraps,
+            dht.last_announce_age_ms
+        ));
         out.push_str("\"relay_hubs\":[");
         for (index, hub) in self.relay_hubs.iter().enumerate() {
             if index > 0 {
@@ -370,7 +394,7 @@ impl Dashboard {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"id\":\"{}\",\"short\":\"{}\",\"name\":\"{}\",\"pid\":{},\"distance\":{},\"tier\":\"{}\",\"send_tier\":\"{}\",\"recv_tier\":\"{}\",\"active\":{},\"connected\":{},\"relayed\":{},\"relay_only\":{},\"fast\":{},\"last_heard_age_s\":{},\"position\":[{},{},{}],\"udp_endpoint\":\"{}\"}}",
+                "{{\"id\":\"{}\",\"short\":\"{}\",\"name\":\"{}\",\"pid\":{},\"distance\":{},\"tier\":\"{}\",\"send_tier\":\"{}\",\"recv_tier\":\"{}\",\"active\":{},\"connected\":{},\"relayed\":{},\"relay_only\":{},\"fast\":{},\"last_heard_age_s\":{},\"position\":[{},{},{}],\"udp_endpoint\":\"{}\",\"location_key\":\"{}\"}}",
                 escape_json(&peer.id),
                 escape_json(&peer.short),
                 escape_json(&peer.name),
@@ -390,7 +414,8 @@ impl Dashboard {
                 num(peer.position[0]),
                 num(peer.position[1]),
                 num(peer.position[2]),
-                escape_json(&peer.udp_endpoint)
+                escape_json(&peer.udp_endpoint),
+                escape_json(&peer.location_key)
             ));
         }
         out.push(']');
@@ -1091,6 +1116,11 @@ a{color:var(--blue)}
       </div>
     </div>
   </section>
+  <section class="panel" id="dhtPanel">
+    <h2>DHT location routing</h2>
+    <div class="cards" id="dhtCards"></div>
+    <div class="sub muted" style="margin-top:8px">44-bit quadtree key · 8-char Base64 · Locate TTL 4</div>
+  </section>
   <section class="grid2">
     <div class="panel"><h2>Peers</h2><div style="overflow:auto"><table id="peers"></table></div></div>
     <div class="panel"><h2>Session</h2><div id="session" class="sub"></div><h2 style="margin-top:14px">Vehicles</h2><div id="vehicles" class="sub"></div></div>
@@ -1498,7 +1528,17 @@ function render(d) {
     ? d.locals.map(v => `<div>vid ${esc(v.vid)} ${v.spawned?'<span class="ok">(spawned)</span>':'<span class="warn">(position only)</span>'} ${v.position?'@ '+v.position.map(x=>Number(x).toFixed(1)).join(', '):''}</div>`).join('')
     : '<div class="no">No local vehicles yet</div>';
 
-  $('peers').innerHTML = `<tr><th>Peer</th><th>Dist</th><th>Send</th><th>Recv</th><th>Active</th><th>Path</th><th>Age</th><th>Position</th></tr>` +
+  const dht = d.dht || {};
+  $('dhtCards').innerHTML = [
+    card('Location key', `<code>${esc(dht.location_key || '?')}</code>`, 'base64'),
+    card('Announcements', esc(dht.announcements || 0), 'Locate bursts'),
+    card('Locate msgs sent', esc(dht.locate_messages || 0), 'queued'),
+    card('Received / forwarded', `${esc(dht.received || 0)} / ${esc(dht.forwarded || 0)}`),
+    card('Bootstrap dials', esc(dht.bootstraps || 0), 'terminal hops'),
+    card('Last announce', `${esc(dht.last_announce_age_ms || 0)} ms ago`),
+  ].join('');
+
+  $('peers').innerHTML = `<tr><th>Peer</th><th>Dist</th><th>Send</th><th>Recv</th><th>Active</th><th>Path</th><th>Age</th><th>DHT key</th><th>Position</th></tr>` +
     ((d.peers||[]).length ? d.peers.map(p => `<tr>
       <td title="${esc(p.id)}">${esc(p.name || p.short)}${p.pid!==null?` <span class="no">pid ${esc(p.pid)}</span>`:''}</td>
       <td>${Number(p.distance).toFixed(1)} m</td>
@@ -1507,6 +1547,7 @@ function render(d) {
       <td class="${cls(p.active)}">${p.active?'yes':'no'}</td>
       <td>${p.relay_only?'<span class="warn">hidden</span>':(p.fast?'<span class="ok">udp</span>':(p.relayed?'<span class="warn">relay</span>':'<span class="no">tcp</span>'))}</td>
       <td>${esc(p.last_heard_age_s)}s</td>
+      <td><code>${esc(p.location_key || '—')}</code></td>
       <td>${p.position.map(x=>Number(x).toFixed(1)).join(', ')}</td>
     </tr>`).join('') : `<tr><td colspan="7" class="no">No peers yet</td></tr>`);
 
