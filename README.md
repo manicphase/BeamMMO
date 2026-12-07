@@ -17,3 +17,17 @@ for the architecture, build/run instructions and the BeamNG/BeamMP setup.
   IP-hiding private proxying, with a toggleable account requirement
 * Original design notes: [Plan overview.md](Plan%20overview.md)
 * Tests: `cd p2p-engine && cargo test`
+
+# Quick play
+
+- Download and run the latest installer for your operating system
+- Start BeamMMO
+- In the UI that opens, in the Bootstrap & Internet section either
+- - Paste a friends bootstrap address, or
+  - - Make sure port forwarding is enabled on your router and make sure the button under "INTERNET ACCESS" says "Public access enabled"
+    - Copy your address from YOUR BOOTSTRAP ADDRESS (it should not start 127. or 192.)
+    - Send that address to your friend
+- Start BeamNG and join a map (BeamNG.earth also works!)
+- Meet your friend in the game
+
+The game features gossip protocols which will automatically add other seen players as potential peers, growing to unlimited players. Leaving the game will not disconnect bootstrapped peers from their games.
