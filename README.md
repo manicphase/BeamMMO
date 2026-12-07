@@ -29,5 +29,6 @@ for the architecture, build/run instructions and the BeamNG/BeamMP setup.
     - Send that address to your friend
 - Start BeamNG and join a map (BeamNG.earth also works!)
 - Meet your friend in the game
+- Add as many people as you want to join your session
 
-The game features gossip protocols which will automatically add other seen players as potential peers, growing to unlimited players. Leaving the game will not disconnect bootstrapped peers from their games.
+This mod features gossip protocols which will automatically add other seen players as potential peers, growing to unlimited players. Leaving the game will not disconnect bootstrapped peers from each other or their games. Once a critical mass of players is reached, you probably won't need to bootstrap anymore.
