@@ -1325,17 +1325,17 @@ impl Node {
                 );
             }
             Body::BootstrapRequest => {
-                if self.config.advertise_as_bootstrap {
-                    let (viewer_pos, viewer_radii) = self.view_of(from, envelope.position);
-                    let peers = self.discoverable_for(viewer_pos, &viewer_radii, Some(from));
-                    self.queue_control_band(
-                        Some(from),
-                        reply_addr,
-                        Body::BootstrapResponse { peers },
-                        Some(Tier::Gossip),
-                        now,
-                    );
-                }
+                // Every peer can introduce a newcomer to its neighbours. A
+                // dedicated seed is still useful, but is no longer required.
+                let (viewer_pos, viewer_radii) = self.view_of(from, envelope.position);
+                let peers = self.discoverable_for(viewer_pos, &viewer_radii, Some(from));
+                self.queue_control_band(
+                    Some(from),
+                    reply_addr,
+                    Body::BootstrapResponse { peers },
+                    Some(Tier::Gossip),
+                    now,
+                );
             }
             Body::BootstrapResponse { peers } => {
                 let count = peers.len();
