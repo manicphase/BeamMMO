@@ -317,7 +317,7 @@ impl Default for AgentConfig {
             start_delay_ms: 0,
             open_dashboard: true,
             beammp_launcher: None,
-            max_render_cars: 1,
+            max_render_cars: 8,
             auto_render: true,
             render_target_ups: 50,
             render_target_fps: 60,
@@ -622,7 +622,7 @@ OPTIONS:
   --no-open-dashboard         Do not open the dashboard in a browser on startup.
   --open-dashboard            Open the dashboard on startup (default).
   --beammp-launcher <PATH>    BeamMP Launcher path for the dashboard button.
-  --max-render-cars <N>       Max remote cars rendered locally (default 1; 0 = all).
+  --max-render-cars <N>       Max remote cars rendered locally (default 8; 0 = all).
   --auto-render               Auto-adjust rendered cars from game updates/s (default).
   --no-auto-render            Disable the automatic render adjustment.
   --render-target-ups <N>     Auto-render target game updates/s (default 50).

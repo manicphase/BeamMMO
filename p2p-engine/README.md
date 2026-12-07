@@ -80,7 +80,7 @@ rendered. Lowering the cap removes the farthest cars; raising it injects waiting
 cars. The API endpoints are `POST /api/session`
 with `{"key":"...","map":"/levels/<level>/info.json"}`, `POST /api/bandwidth`
 with `{"upload_bps":…,"download_bps":…}` (bytes/second), and `POST /api/render`
-with `{"max_cars":N}`. The CLI option is `--max-render-cars N` (0 = all).
+with `{"max_cars":N}`. The CLI option is `--max-render-cars N` (default 8; 0 = all).
 
 ### BeamMP event-queue auto-apply
 
