@@ -824,7 +824,7 @@ fn handle_client(
                     &mut stream,
                     "409 Conflict",
                     "application/json; charset=utf-8",
-                    br#"{"error":"BeamNG not found; set --beammp-launcher"}"#,
+                    br#"{"error":"BeamNG not found; set the launcher path"}"#,
                     head_only,
                 );
             }
@@ -1483,7 +1483,7 @@ function render(d) {
   const launcherState = d.beammp_state || 'not found';
   const launcherBusy = ['launched','running','game connected'].includes(launcherState);
   $('launchBeamMpBtn').disabled = !launcherPath || launcherBusy;
-  $('launchBeamMpBtn').title = launcherPath || 'BeamNG not found; set --beammp-launcher';
+  $('launchBeamMpBtn').title = launcherPath || 'BeamNG not found; set the launcher path';
   $('beammpState').textContent = launcherState;
   $('bootAddr').value = boot.seed || '';
   $('bootAddr').placeholder = boot.private ? 'private via hub' : 'not available';

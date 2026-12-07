@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=BeamMP Launcher
-Comment=Launch BeamNG.drive with BeamMP
+Name=BeamMMO Launcher
+Comment=Launch BeamNG.drive with BeamMMO
 Exec=/opt/beammo/BeamMP-Launcher --no-download
 Path=/opt/beammo
 Icon=applications-games

@@ -1,5 +1,5 @@
 Package: beammo
-Version: 0.0.39~standalone
+Version: 0.0.40~standalone
 Section: games
 Priority: optional
 Architecture: amd64
@@ -8,4 +8,4 @@ Depends: libc6 (>= 2.39), libstdc++6, libgcc-s1, zlib1g, libcurl4, libssl3
 Description: BeamMMO peer-to-peer BeamNG agent
  BeamMMO runs BeamNG.drive through a distance-aware P2P BeamMP swarm,
  with a live dashboard, public level lobbies, private session keys and
- adaptive upload/download radii. Includes the BeamMP Launcher.
+ adaptive upload/download radii. Includes the bundled compatibility launcher.
