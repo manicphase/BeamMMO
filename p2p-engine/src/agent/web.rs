@@ -1032,16 +1032,9 @@ select{min-width:250px}
 .muted{color:var(--dim)}
 #sessionMsg,#bwMsg{min-height:17px}
 .bwrow .k{display:inline;margin:0}
-.quickstart{border-color:var(--blue);box-shadow:0 0 0 1px rgba(88,166,255,.14)}
-.quicksteps{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin:4px 0 8px}
-.qstep{display:flex;gap:10px;background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10px}
-.qstep .num{flex:0 0 24px;height:24px;border-radius:50%;background:var(--blue);color:#0d1117;font-weight:700;display:flex;align-items:center;justify-content:center;font-size:12px}
-.qstep .k{margin:0 0 3px}
-.qstep code{color:var(--text);background:#161b22;border:1px solid var(--line);border-radius:4px;padding:1px 5px}
-.mini{font-size:11px;padding:2px 7px}
-#quickInvite{margin:4px 0 6px;white-space:pre-wrap;word-break:break-all;color:var(--dim);font-size:12px;min-height:16px}
-#quickMsg{min-height:16px}
 a{color:var(--blue)}
+.table-scroll{max-height:360px;overflow:auto;border:1px solid var(--line);border-radius:6px}
+.table-scroll table{min-width:760px}
 </style>
 </head>
 <body>
@@ -1054,17 +1047,6 @@ a{color:var(--blue)}
 </header>
 <main>
   <section class="cards" id="cards"></section>
-  <section class="panel quickstart" id="quickstart">
-    <h2>Quick start</h2>
-    <div class="quicksteps">
-      <div class="qstep"><span class="num">1</span><div><div class="k">Launch BeamNG</div><div>Start BeamNG.drive with the BeamMMO client. <button id="launchBeamMpBtn" class="mini" onclick="launchBeamMp()">Launch BeamNG</button> <span id="beammpState" class="sub"></span></div></div></div>
-      <div class="qstep"><span class="num">2</span><div><div class="k">Connect</div><div>BeamMMO connects automatically; if needed use <b>Direct Connect</b> with <code id="quickConnect">127.0.0.1:30814</code> <button class="mini" onclick="copyQuickConnect()">Copy</button></div></div></div>
-      <div class="qstep"><span class="num">3</span><div><div class="k">Spawn</div><div>Pick a vehicle. The local vehicle count should become <b>1</b>.</div></div></div>
-      <div class="qstep"><span class="num">4</span><div><div class="k">Invite</div><div>Share the seed <code id="quickSeed">…</code> and key <code id="quickKey">…</code>, or send the guest package. <button class="mini" onclick="copyQuickInvite()">Copy command</button></div></div></div>
-    </div>
-    <pre id="quickInvite"></pre>
-    <small class="muted">Load any map in BeamNG; BeamMMO creates the server session from the live map name. <span id="quickMsg"></span></small>
-  </section>
   <section class="panel" id="sessionPanel">
     <h2>Session and server key</h2>
     <div class="row">
@@ -1122,7 +1104,7 @@ a{color:var(--blue)}
     <div class="sub muted" style="margin-top:8px">44-bit quadtree key · 8-char Base64 · Locate TTL 4</div>
   </section>
   <section class="grid2">
-    <div class="panel"><h2>Peers</h2><div style="overflow:auto"><table id="peers"></table></div></div>
+    <div class="panel"><h2>Peers</h2><div class="table-scroll"><table id="peers"></table></div></div>
     <div class="panel"><h2>Session</h2><div id="session" class="sub"></div><h2 style="margin-top:14px">Vehicles</h2><div id="vehicles" class="sub"></div></div>
   </section>
   <section class="panel"><h2>Dynamic radii &amp; bandwidth</h2>
@@ -1156,7 +1138,7 @@ a{color:var(--blue)}
     </div>
     <div id="bands"></div></section>
   <section class="grid2">
-    <div class="panel"><h2>Player roster</h2><div style="overflow:auto"><table id="remotes"></table></div></div>
+    <div class="panel"><h2>Player roster</h2><div class="table-scroll"><table id="remotes"></table></div></div>
     <div class="panel"><h2>Router / NAT</h2><div id="nat" class="sub"></div></div>
   </section>
   <section class="panel"><h2>Recent events</h2><div id="log" class="log"></div></section>
@@ -1196,29 +1178,11 @@ function levelIdFromMap(map) {
 async function copyText(text, label) {
   try {
     await navigator.clipboard.writeText(text);
-    $('quickMsg').textContent = label + ' copied.';
+    $('bootMsg').textContent = label + ' copied.';
   } catch (error) {
     window.prompt('Copy ' + label + ':', text);
   }
-  setTimeout(() => { $('quickMsg').textContent = ''; }, 2500);
-}
-
-function copyQuickConnect() { copyText($('quickConnect').textContent, 'Direct Connect address'); }
-function copyQuickInvite() { copyText($('quickInvite').textContent, 'invite command'); }
-
-async function launchBeamMp() {
-  const button = $('launchBeamMpBtn');
-  button.disabled = true;
-  $('quickMsg').textContent = 'Launching BeamNG…';
-  try {
-    const response = await fetch('/api/launch/beammp', {method: 'POST'});
-    if (!response.ok) throw new Error(await response.text());
-    $('quickMsg').textContent = 'BeamNG launch requested.';
-    setTimeout(refresh, 1200);
-  } catch (error) {
-    button.disabled = false;
-    $('quickMsg').textContent = 'Could not launch BeamNG: ' + error.message;
-  }
+  setTimeout(() => { $('bootMsg').textContent = ''; }, 2500);
 }
 
 function initSession(d) {
@@ -1505,16 +1469,6 @@ function render(d) {
   $('bands').innerHTML = bandTable('Upload', d.bands.upload, d.upload_radii) + '<div style="height:12px"></div>' + bandTable('Download', d.bands.download, d.download_radii);
 
   const boot = d.bootstrap || {};
-  $('quickConnect').textContent = '127.0.0.1:' + d.game_port;
-  $('quickSeed').textContent = boot.seed || 'not public yet';
-  $('quickKey').textContent = boot.key || '';
-  $('quickInvite').textContent = boot.command || '';
-  const launcherPath = d.beammp_launcher || '';
-  const launcherState = d.beammp_state || 'not found';
-  const launcherBusy = ['launched','running','game connected'].includes(launcherState);
-  $('launchBeamMpBtn').disabled = !launcherPath || launcherBusy;
-  $('launchBeamMpBtn').title = launcherPath || 'BeamNG not found; set the launcher path';
-  $('beammpState').textContent = launcherState;
   $('bootAddr').value = boot.seed || '';
   $('bootAddr').placeholder = boot.private ? 'private via hub' : 'not available';
   $('bootCmd').textContent = boot.command || '';
