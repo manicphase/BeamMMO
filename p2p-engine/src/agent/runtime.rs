@@ -1743,6 +1743,7 @@ impl Agent {
                     if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
                         let changed = self.local_anchor != Some((lat, lon));
                         self.local_anchor = Some((lat, lon));
+                        self.refresh_all_peer_node_positions();
                         if changed {
                             self.node.broadcast_app(
                                 AppMsg::Anchor { lat, lon }.encode(),
@@ -2180,7 +2181,11 @@ impl Agent {
                     let lon = value.get("aLon").and_then(|v| v.as_f64());
                     if let (Some(lat), Some(lon)) = (lat, lon) {
                         if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+                            let changed = self.local_anchor != Some((lat, lon));
                             self.local_anchor = Some((lat, lon));
+                            if changed {
+                                self.refresh_all_peer_node_positions();
+                            }
                             self.send_earth_anchors();
                         }
                     }
@@ -2210,6 +2215,10 @@ impl Agent {
         self.local_player_spawned = false;
         self.local_player_vid = None;
         self.local_anchor = None;
+        let owners: Vec<PeerId> = self.remotes.keys().copied().collect();
+        for owner in owners {
+            self.node.set_peer_position_override(owner, None);
+        }
         self.pending_positions.clear();
         for player in self.remotes.values_mut() {
             for vehicle in player.vehicles.values_mut() {
@@ -2392,6 +2401,9 @@ impl Agent {
                     println!("[p2p] {id} connected");
                 }
             }
+            NodeEvent::Moved { id, .. } => {
+                self.refresh_peer_node_position(id);
+            }
             NodeEvent::RadiusChanged {
                 direction,
                 tier,
@@ -2555,10 +2567,18 @@ impl Agent {
             }
             AppMsg::Anchor { lat, lon } => {
                 if -90.0 <= lat && lat <= 90.0 && -180.0 <= lon && lon <= 180.0 {
+                    let changed = self.remotes.get(&owner).and_then(|player| player.anchor)
+                        != Some((lat, lon));
                     let player = self.ensure_remote(owner);
                     player.anchor = Some((lat, lon));
                     self.send_earth_anchors();
-                    self.retry_remote_spawns(owner);
+                    self.refresh_peer_node_position(owner);
+                    // Anchors are rebroadcast every 5s. Only a changed anchor
+                    // may need spawn replay; otherwise 60 peers would trigger
+                    // 12 render-cap sweeps per second.
+                    if changed {
+                        self.retry_remote_spawns(owner);
+                    }
                 }
             }
             AppMsg::Snapshot {
@@ -3031,6 +3051,44 @@ impl Agent {
             .flat_map(|player| player.vehicles.values())
             .filter(|vehicle| vehicle.injected)
             .count()
+    }
+
+    /// Convert a peer's advertised raw position into this agent's local Earth
+    /// frame. The node's descriptor remains raw on the wire; only distance and
+    /// tier decisions use the override.
+    fn refresh_peer_node_position(&mut self, owner: PeerId) {
+        let Some(raw) = self.node.peer_raw_position(owner) else {
+            return;
+        };
+        let remote_anchor = self.remotes.get(&owner).and_then(|player| player.anchor);
+        let Some((local_lat, local_lon)) = self.local_anchor else {
+            self.node.set_peer_position_override(owner, None);
+            return;
+        };
+        let Some((remote_lat, remote_lon)) = remote_anchor else {
+            self.node.set_peer_position_override(owner, None);
+            return;
+        };
+        let (x, y, z) = geodesy::transform_world_position(
+            raw.x as f64,
+            raw.y as f64,
+            raw.z as f64,
+            remote_lat,
+            remote_lon,
+            local_lat,
+            local_lon,
+        );
+        self.node.set_peer_position_override(
+            owner,
+            Some(crate::math::Vec3::new(x as f32, y as f32, z as f32)),
+        );
+    }
+
+    fn refresh_all_peer_node_positions(&mut self) {
+        let owners: Vec<PeerId> = self.remotes.keys().copied().collect();
+        for owner in owners {
+            self.refresh_peer_node_position(owner);
+        }
     }
 
     fn local_game_position(&self) -> crate::math::Vec3 {

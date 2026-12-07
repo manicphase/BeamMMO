@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-netcode"
-version = "0.0.42"
+version = "0.0.43"
 dependencies = [
  "flate2",
  "serde",

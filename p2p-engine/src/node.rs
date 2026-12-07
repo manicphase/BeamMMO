@@ -248,6 +248,8 @@ pub enum NodeEvent {
 
 struct PeerState {
     descriptor: PeerDescriptor,
+    /// Position in our local frame after any floating-origin conversion.
+    position_override: Option<Vec3>,
     distance: f32,
     /// Tier for data we send to this peer.
     send_tier: Tier,
@@ -519,6 +521,23 @@ impl Node {
         self.position = position;
     }
 
+    /// Override a peer's position for local interest calculations. The wire
+    /// descriptor remains untouched; Earth agents use this to convert remote
+    /// floating-origin coordinates into their own frame.
+    pub fn set_peer_position_override(&mut self, id: PeerId, position: Option<Vec3>) {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.position_override = position;
+        }
+    }
+
+    pub fn peer_raw_position(&self, id: PeerId) -> Option<Vec3> {
+        self.peers.get(&id).map(|peer| peer.descriptor.position)
+    }
+
+    fn peer_effective_position(peer: &PeerState) -> Vec3 {
+        peer.position_override.unwrap_or(peer.descriptor.position)
+    }
+
     pub fn upload_radii(&self) -> Radii {
         self.upload_radii.current()
     }
@@ -645,7 +664,7 @@ impl Node {
             .map(|p| PeerSnapshot {
                 id: p.descriptor.id,
                 endpoint: p.descriptor.endpoint.clone(),
-                position: p.descriptor.position,
+                position: Self::peer_effective_position(p),
                 distance: p.distance,
                 tier: p.send_tier.max(p.recv_tier),
                 send_tier: p.send_tier,
@@ -1424,6 +1443,7 @@ impl Node {
         } else {
             let peer = PeerState {
                 descriptor,
+                position_override: None,
                 distance: self.position.distance(position),
                 send_tier: Tier::None,
                 recv_tier: Tier::None,
@@ -1599,12 +1619,12 @@ impl Node {
             .peers
             .values()
             .filter(|peer| peer.active)
-            .map(|peer| my_pos.distance(peer.descriptor.position))
+            .map(|peer| my_pos.distance(Self::peer_effective_position(peer)))
             .collect();
         let download_connected: Vec<f32> = self
             .peers
             .values()
-            .map(|peer| my_pos.distance(peer.descriptor.position))
+            .map(|peer| my_pos.distance(Self::peer_effective_position(peer)))
             .collect();
         let mut known = download_connected.clone();
         known.extend(
@@ -1644,7 +1664,7 @@ impl Node {
         let mut views: Vec<PeerView> = Vec::with_capacity(self.peers.len());
 
         for peer in self.peers.values_mut() {
-            let distance = my_pos.distance(peer.descriptor.position);
+            let distance = my_pos.distance(Self::peer_effective_position(peer));
             peer.distance = distance;
 
             // What we send is capped by their download consent; what we receive
@@ -1727,7 +1747,7 @@ impl Node {
         for id in expired {
             if let Some(peer) = self.peers.remove(&id) {
                 self.relay_peers.remove(&id);
-                let within_gossip = self.position.distance(peer.descriptor.position)
+                let within_gossip = self.position.distance(Self::peer_effective_position(&peer))
                     <= self
                         .upload_radii
                         .current()
@@ -1898,7 +1918,7 @@ impl Node {
             let (addr, viewer_pos, viewer_radii) = match self.peers.get(&id) {
                 Some(peer) if !peer.descriptor.endpoint.is_empty() => (
                     peer.descriptor.endpoint.clone(),
-                    peer.descriptor.position,
+                    Self::peer_effective_position(peer),
                     peer.descriptor.download_radii,
                 ),
                 _ => continue,
@@ -1921,7 +1941,10 @@ impl Node {
     /// envelope position and our own radii if we have not seen it yet.
     fn view_of(&self, id: PeerId, fallback_position: Vec3) -> (Vec3, Radii) {
         match self.peers.get(&id) {
-            Some(peer) => (peer.descriptor.position, peer.descriptor.download_radii),
+            Some(peer) => (
+                Self::peer_effective_position(peer),
+                peer.descriptor.download_radii,
+            ),
             None => (fallback_position, self.download_radii.current()),
         }
     }
