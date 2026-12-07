@@ -1021,7 +1021,6 @@ tr:last-child td{border-bottom:0}
 .bar > i{display:block;height:100%;background:var(--green)}
 .bar > i.over{background:var(--orange)}
 .panel .k{font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:var(--dim);margin:4px 0 6px}
-#bootCmd{min-height:20px}
 #bootMsg{min-height:18px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:7px 0}
 input,select,button{background:#0d1117;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit}
@@ -1085,15 +1084,14 @@ a{color:var(--blue)}
         <div class="k">Your bootstrap address</div>
         <div class="row"><input id="bootAddr" readonly placeholder="not available"><button onclick="copyBootstrap()">Copy</button></div>
         <small id="bootNote" class="muted"></small>
-        <pre id="bootCmd"></pre>
       </div>
       <div>
         <div class="k">Connect to another bootstrap</div>
         <div class="row"><input id="bootInput" placeholder="host:port"><button onclick="addBootstrap()">Connect</button></div>
         <small class="muted">Paste the P2P seed address another player shared with you.</small>
-        <div class="k" style="margin-top:14px">Public hosting</div>
-        <div class="row"><button id="openBtn" onclick="openInternet()">Open to internet</button><span id="hostState" class="muted"></span></div>
-        <small class="muted">Enables bootstrap/relay and asks your router (UPnP/NAT-PMP) to forward the P2P port. This exposes the agent to the internet.</small>
+        <div class="k" style="margin-top:14px">Internet access</div>
+        <div class="row"><button id="openBtn" onclick="openInternet()">Make server public</button><span id="hostState" class="muted"></span></div>
+        <small class="muted">Makes your P2P endpoint reachable from the internet and asks your router (UPnP/NAT-PMP) to forward the port.</small>
         <div id="bootMsg" class="sub"></div>
       </div>
     </div>
@@ -1183,6 +1181,11 @@ async function copyText(text, label) {
     window.prompt('Copy ' + label + ':', text);
   }
   setTimeout(() => { $('bootMsg').textContent = ''; }, 2500);
+}
+
+function copyBootstrap() {
+  const address = $('bootAddr').value;
+  if (address) copyText(address, 'Bootstrap address');
 }
 
 function initSession(d) {
@@ -1471,12 +1474,18 @@ function render(d) {
   const boot = d.bootstrap || {};
   $('bootAddr').value = boot.seed || '';
   $('bootAddr').placeholder = boot.private ? 'private via hub' : 'not available';
-  $('bootCmd').textContent = boot.command || '';
   $('bootNote').textContent = boot.note || '';
   $('bootNote').className = boot.internet ? 'sub ok' : 'sub muted';
-  $('hostState').textContent = boot.private ? 'private via hub' : (boot.hosting ? (boot.internet ? 'public' : 'hosting on LAN') : 'not hosting');
+  $('hostState').textContent = boot.private
+    ? 'private via relay'
+    : (boot.internet ? 'public and reachable' : (boot.hosting ? 'LAN only — not public yet' : 'offline / not hosting'));
   $('openBtn').disabled = !!boot.private || !!boot.internet;
-  $('openBtn').textContent = boot.internet ? 'Public' : (boot.hosting ? 'Try public mapping' : 'Open to internet');
+  $('openBtn').textContent = boot.private
+    ? 'Public access unavailable'
+    : (boot.internet ? 'Public access enabled' : (boot.hosting ? 'Retry public port mapping' : 'Make server public'));
+  $('openBtn').title = boot.private
+    ? 'Private mode uses the relay hub instead of a direct public endpoint'
+    : (boot.internet ? 'A public P2P endpoint is available' : 'Ask the router to open a public P2P endpoint');
 
   $('vehicles').innerHTML = (d.locals||[]).length
     ? d.locals.map(v => `<div>vid ${esc(v.vid)} ${v.spawned?'<span class="ok">(spawned)</span>':'<span class="warn">(position only)</span>'} ${v.position?'@ '+v.position.map(x=>Number(x).toFixed(1)).join(', '):''}</div>`).join('')
