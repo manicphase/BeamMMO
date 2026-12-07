@@ -368,6 +368,7 @@ struct Agent {
     next_render_rebalance: u64,
     next_world_resync: u64,
     next_position_keyframe: u64,
+    next_anchor_broadcast: u64,
     last_game_packet_ms: u64,
     game_packets: u32,
     game_packet_window_ms: u64,
@@ -880,6 +881,7 @@ impl Agent {
             next_render_rebalance: 0,
             next_world_resync: 0,
             next_position_keyframe: 0,
+            next_anchor_broadcast: 0,
             last_game_packet_ms: 0,
             game_packets: 0,
             game_packet_window_ms: 0,
@@ -1131,6 +1133,16 @@ impl Agent {
                 self.next_render_rebalance = self.now + 2_000;
                 self.auto_adjust_render();
                 self.enforce_render_cap();
+            }
+            if self.now >= self.next_anchor_broadcast {
+                self.next_anchor_broadcast = self.now + 5_000;
+                if let Some((lat, lon)) = self.local_anchor {
+                    self.node.broadcast_app(
+                        AppMsg::Anchor { lat, lon }.encode(),
+                        Tier::LowFreq,
+                        true,
+                    );
+                }
             }
             if self.now >= self.next_world_resync {
                 self.next_world_resync = self.now + 5_000;
@@ -1702,6 +1714,9 @@ impl Agent {
             return;
         }
         if let Some(json) = text.strip_prefix("BMMAnchor:") {
+            if self.cfg.verbose {
+                println!("[game] BMMAnchor packet: {json}");
+            }
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
                 let lat = value.get("lat").and_then(|v| v.as_f64());
                 let lon = value.get("lon").and_then(|v| v.as_f64());
@@ -2137,6 +2152,21 @@ impl Agent {
 
     fn on_local_event(&mut self, text: &str) {
         if let Some((name, data)) = beam::parse_event(text) {
+            // BeamNG.Earth publishes the local anchor in its bngePose event.
+            // Use it as a fallback when the optional BeamMMOEarth bridge is not
+            // active, so the agent can still build bngeAnchors for peers.
+            if name == "bngePose" {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
+                    let lat = value.get("aLat").and_then(|v| v.as_f64());
+                    let lon = value.get("aLon").and_then(|v| v.as_f64());
+                    if let (Some(lat), Some(lon)) = (lat, lon) {
+                        if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+                            self.local_anchor = Some((lat, lon));
+                            self.send_earth_anchors();
+                        }
+                    }
+                }
+            }
             let msg = AppMsg::Event { name, data }.encode();
             self.node.broadcast_app(msg, Tier::LowFreq, true);
         }
@@ -2856,23 +2886,13 @@ impl Agent {
             // Earth sessions must not place a remote car with raw coordinates
             // from another floating origin. Vanilla (no anchors) stays raw.
             let anchor_pair = match (self.local_anchor, remote_anchor) {
-                (None, None) => None,
                 (Some(local), Some(remote)) => Some((remote, local)),
-                _ => {
-                    if let Some(vehicle) = self
-                        .remotes
-                        .get_mut(&owner)
-                        .and_then(|p| p.vehicles.get_mut(&entity))
-                    {
-                        vehicle.injected = false;
-                    }
-                    return;
-                }
+                _ => None, // vanilla or one-sided peer: keep the raw path
             };
             // The local game can receive remote snapshots while the level and
             // local player are still initialising. Sending Os then creates a
             // car BeamNG later discards, while leaving `injected` stale.
-            if !self.local_player_spawned {
+            if !self.local_player_spawned && self.local_anchor.is_none() {
                 if let Some(vehicle) = self
                     .remotes
                     .get_mut(&owner)
