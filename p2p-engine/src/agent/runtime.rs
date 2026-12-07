@@ -1171,6 +1171,8 @@ impl Agent {
                 if let Some(key) = self.local_location_key() {
                     self.node.set_location_key(key);
                     self.node.announce_location(key);
+                    let b64 = Self::location_key_base64(key);
+                    send_game_text(&self.shared, &format!("E:onBeamMMOSetLocation:{b64}"));
                 }
             }
             if self.now >= self.next_world_resync {
@@ -3116,6 +3118,24 @@ impl Agent {
     /// Convert a peer's advertised raw position into this agent's local Earth
     /// frame. The node's descriptor remains raw on the wire; only distance and
     /// tier decisions use the override.
+    fn location_key_base64(key: u64) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = key.to_be_bytes();
+        let six = &bytes[2..];
+        let mut out = String::with_capacity(8);
+        for chunk in six.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(ALPHABET[(b0 >> 2) as usize] as char);
+            out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            out.push(ALPHABET[(b2 & 0x3f) as usize] as char);
+        }
+        out
+    }
+
     fn refresh_peer_node_position(&mut self, owner: PeerId) {
         let Some(raw) = self.node.peer_raw_position(owner) else {
             return;
