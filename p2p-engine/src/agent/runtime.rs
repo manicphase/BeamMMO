@@ -1033,6 +1033,7 @@ impl Agent {
             note,
         };
         dashboard.logs = web::recent_logs(&self.logs);
+        let local_position = self.local_game_position();
         dashboard.peers = self
             .node
             .peers()
@@ -1040,12 +1041,26 @@ impl Agent {
             .map(|peer| {
                 let remote = self.remotes.get(&peer.id);
                 let id = peer_hex(peer.id);
+                // P2P node positions and vehicle positions are in different
+                // floating-origin frames on BeamNG.Earth. Prefer the nearest
+                // anchor-transformed vehicle, then fall back to the P2P node.
+                let nearest_vehicle = remote.and_then(|player| {
+                    player
+                        .vehicles
+                        .values()
+                        .filter_map(|vehicle| {
+                            let position =
+                                self.remote_vehicle_local_position(vehicle, player.anchor)?;
+                            Some((local_position.distance(position), position))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                });
                 PeerRow {
                     short: short_peer(&id),
                     id,
                     name: remote.map(|player| player.name.clone()).unwrap_or_default(),
                     pid: remote.map(|player| player.pid),
-                    distance: peer.distance,
+                    distance: nearest_vehicle.map(|(d, _)| d).unwrap_or(peer.distance),
                     tier: peer.tier.as_str().to_string(),
                     send_tier: peer.send_tier.as_str().to_string(),
                     recv_tier: peer.recv_tier.as_str().to_string(),
@@ -1055,7 +1070,11 @@ impl Agent {
                     relay_only: peer.relay_only,
                     fast: peer.fast,
                     last_heard_age_s: self.now.saturating_sub(peer.last_heard_ms) / 1000,
-                    position: [peer.position.x, peer.position.y, peer.position.z],
+                    position: nearest_vehicle.map(|(_, p)| [p.x, p.y, p.z]).unwrap_or([
+                        peer.position.x,
+                        peer.position.y,
+                        peer.position.z,
+                    ]),
                     udp_endpoint: String::from_utf8_lossy(&peer.udp_endpoint).to_string(),
                 }
             })
@@ -2906,12 +2925,14 @@ impl Agent {
                 return;
             }
             if !self.local_positions.is_empty() {
-                let local_position = self.node.position();
+                let local_position = self.local_game_position();
                 let too_close = self
                     .remotes
                     .get(&owner)
                     .and_then(|player| player.vehicles.get(&entity))
-                    .and_then(|vehicle| self.remote_vehicle_distance(vehicle, local_position))
+                    .and_then(|vehicle| {
+                        self.remote_vehicle_distance(vehicle, remote_anchor, local_position)
+                    })
                     .map(|distance| distance < SPAWN_EXCLUSION_M)
                     .unwrap_or(false);
                 if too_close && !name.ends_with("(AI)") {
@@ -3012,37 +3033,70 @@ impl Agent {
             .count()
     }
 
-    fn remote_vehicle_distance(
+    fn local_game_position(&self) -> crate::math::Vec3 {
+        self.local_positions
+            .values()
+            .filter_map(|json| beam::extract_pos(json))
+            .find(|pos| pos.iter().all(|value| value.is_finite()))
+            .map(|pos| crate::math::Vec3::new(pos[0], pos[1], pos[2]))
+            .unwrap_or_else(|| self.node.position())
+    }
+
+    fn remote_vehicle_local_position(
         &self,
         vehicle: &RemoteVehicle,
-        local_position: crate::math::Vec3,
-    ) -> Option<f32> {
+        remote_anchor: Option<(f64, f64)>,
+    ) -> Option<crate::math::Vec3> {
         let position = vehicle
             .position
             .as_deref()
             .or(vehicle.car.as_deref())
             .and_then(beam::extract_pos)
             .filter(|pos| pos.iter().all(|value| value.is_finite()))?;
-        Some(local_position.distance(crate::math::Vec3::new(
-            position[0],
-            position[1],
-            position[2],
-        )))
+        let (x, y, z) = match (self.local_anchor, remote_anchor) {
+            (Some((local_lat, local_lon)), Some((remote_lat, remote_lon))) => {
+                geodesy::transform_world_position(
+                    position[0] as f64,
+                    position[1] as f64,
+                    position[2] as f64,
+                    remote_lat,
+                    remote_lon,
+                    local_lat,
+                    local_lon,
+                )
+            }
+            _ => (position[0] as f64, position[1] as f64, position[2] as f64),
+        };
+        Some(crate::math::Vec3::new(x as f32, y as f32, z as f32))
+    }
+
+    fn remote_vehicle_distance(
+        &self,
+        vehicle: &RemoteVehicle,
+        remote_anchor: Option<(f64, f64)>,
+        local_position: crate::math::Vec3,
+    ) -> Option<f32> {
+        Some(local_position.distance(self.remote_vehicle_local_position(vehicle, remote_anchor)?))
     }
 
     fn visible_car_count(&self) -> usize {
         if self.local_positions.is_empty() {
             return 0;
         }
-        let local_position = self.node.position();
+        let local_position = self.local_game_position();
         let gossip = self.node.download_radii().gossip;
         self.remotes
             .values()
             .filter(|player| player.visible)
-            .flat_map(|player| player.vehicles.values())
-            .filter(|vehicle| vehicle.car.is_some())
-            .filter(|vehicle| {
-                self.remote_vehicle_distance(vehicle, local_position)
+            .flat_map(|player| {
+                player
+                    .vehicles
+                    .values()
+                    .map(move |vehicle| (player.anchor, vehicle))
+            })
+            .filter(|(_, vehicle)| vehicle.car.is_some())
+            .filter(|(anchor, vehicle)| {
+                self.remote_vehicle_distance(vehicle, *anchor, local_position)
                     .map(|distance| distance <= gossip)
                     .unwrap_or(false)
             })
@@ -3137,7 +3191,7 @@ impl Agent {
         if self.local_positions.is_empty() {
             return;
         }
-        let local_position = self.node.position();
+        let local_position = self.local_game_position();
         if !local_position.x.is_finite()
             || !local_position.y.is_finite()
             || !local_position.z.is_finite()
@@ -3157,19 +3211,20 @@ impl Agent {
                 // Apply the dynamic radius per vehicle. A player can own many
                 // cars spread across the map; the peer radius alone would treat
                 // all of them as if they were at the player's single position.
-                let distance = match self.remote_vehicle_distance(vehicle, local_position) {
-                    Some(distance)
-                        if distance <= gossip
-                            && (distance >= SPAWN_EXCLUSION_M || vehicle.injected) =>
-                    {
-                        distance
-                    }
-                    // Missing, non-finite or out-of-radius data is never
-                    // registered at [0,0,0] or at the peer's position. New
-                    // cars inside the exclusion zone are held back; an
-                    // already-present car is not removed from under us.
-                    _ => continue,
-                };
+                let distance =
+                    match self.remote_vehicle_distance(vehicle, player.anchor, local_position) {
+                        Some(distance)
+                            if distance <= gossip
+                                && (distance >= SPAWN_EXCLUSION_M || vehicle.injected) =>
+                        {
+                            distance
+                        }
+                        // Missing, non-finite or out-of-radius data is never
+                        // registered at [0,0,0] or at the peer's position. New
+                        // cars inside the exclusion zone are held back; an
+                        // already-present car is not removed from under us.
+                        _ => continue,
+                    };
                 candidates.push((distance, *owner, *entity, player.pid));
             }
         }

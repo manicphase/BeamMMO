@@ -217,6 +217,22 @@ fn quat_mul(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> (f64, f64, f64,
     )
 }
 
+/// Transform a local world position from one anchor frame into another.
+pub fn transform_world_position(
+    x: f64,
+    y: f64,
+    z: f64,
+    from_lat: f64,
+    from_lon: f64,
+    to_lat: f64,
+    to_lon: f64,
+) -> (f64, f64, f64) {
+    let from = Anchor::new(from_lat, from_lon);
+    let to = Anchor::new(to_lat, to_lon);
+    let (lat, lon, h) = from.world_to_geodetic(x, y, z);
+    to.geodetic_to_world(lat, lon, h)
+}
+
 /// Transform an `Os` car JSON position/rotation from one anchor frame to another.
 pub fn transform_spawn_car(
     car: &str,
@@ -283,6 +299,14 @@ mod tests {
         let p = v["pos"].as_array().unwrap();
         assert!((p[0].as_f64().unwrap() - 100.0).abs() < 0.001);
         assert!((p[1].as_f64().unwrap() - 200.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn world_position_between_anchors_is_identity() {
+        let (x, y, z) = transform_world_position(100.0, 200.0, 10.0, 58.0, -3.88, 58.0, -3.88);
+        assert!((x - 100.0).abs() < 0.01);
+        assert!((y - 200.0).abs() < 0.01);
+        assert!((z - 10.0).abs() < 0.01);
     }
 
     #[test]
