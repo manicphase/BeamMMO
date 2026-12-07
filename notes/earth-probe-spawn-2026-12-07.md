@@ -17,7 +17,15 @@ Findings:
   `knownPeers=2` with Probe1 at the same anchor.
 - The host game threw `MPVehicleGE.lua:1924 attempt to index local 'veh' (a nil
   value)` during the probe. Nil guard added to the native asset in 0.0.39.
-  This guard requires a game/native-mod reload to take effect.
 
-Mock-client peer-table positions still read `[0,0,0]`; the mock does not send a
-P2P node position update. This is separate from the remote vehicle position.
+After reloading BeamNG with 0.0.39:
+
+- Host local: `[-273.66, -3.71, 27.16]`
+- Probe1 peer position: `[-263.66, -3.71, 27.16]` (exactly 10 m east)
+- Host anchor: `58.0,-3.88`; Probe1 anchor matches
+- `/api/status`: Probe1 rendered 1, stayed rendered >12 s
+- Game log: spawned near 0 km; no `MPVehicleGE.lua:1924`, no Probe1
+  Vehicle/Player delete
+- Screenshot showed the Probe1 car visibly parked 10 m away
+
+The mock's P2P peer position is now populated for Probe1; no teleport observed.
