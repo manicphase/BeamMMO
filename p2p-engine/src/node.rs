@@ -34,6 +34,10 @@ const FAST_PATH_TIMEOUT_MS: u64 = 30_000;
 /// Datagrams larger than this fall back to the reliable TCP path.
 const FAST_MAX_DATAGRAM: usize = 1_200;
 const FAST_BURST_PER_TICK: usize = 8;
+/// Location announcements fan out to the closest known peers and are forwarded
+/// only towards keys closer to the target.
+const LOCATE_FANOUT: usize = 3;
+const LOCATE_TTL: u8 = 4;
 
 /// Configuration for a [`Node`].
 #[derive(Clone, Debug)]
@@ -250,6 +254,8 @@ struct PeerState {
     descriptor: PeerDescriptor,
     /// Position in our local frame after any floating-origin conversion.
     position_override: Option<Vec3>,
+    /// Location quadtree key after local-frame conversion.
+    location_key: Option<u64>,
     distance: f32,
     /// Tier for data we send to this peer.
     send_tier: Tier,
@@ -379,6 +385,7 @@ pub struct Node {
     fast_last_punch: HashMap<PeerId, u64>,
     config: NodeConfig,
     position: Vec3,
+    location_key: u64,
     upload_radii: DynamicRadii,
     download_radii: DynamicRadii,
     peers: HashMap<PeerId, PeerState>,
@@ -438,6 +445,7 @@ impl Node {
             fast_last_punch: HashMap::new(),
             config,
             position: Vec3::ZERO,
+            location_key: 0,
             upload_radii,
             download_radii,
             peers: HashMap::new(),
@@ -532,6 +540,54 @@ impl Node {
 
     pub fn peer_raw_position(&self, id: PeerId) -> Option<Vec3> {
         self.peers.get(&id).map(|peer| peer.descriptor.position)
+    }
+
+    pub fn set_location_key(&mut self, key: u64) {
+        self.location_key = key;
+    }
+
+    pub fn set_peer_location_key(&mut self, id: PeerId, key: Option<u64>) {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.location_key = key;
+        }
+    }
+
+    /// Announce our location key toward peers closest to it. No wire descriptor
+    /// is changed; this is a routing hint used to bootstrap nearby peers.
+    pub fn announce_location(&mut self, key: u64) {
+        self.location_key = key;
+        let now = self.now;
+        let mut targets: Vec<(u64, PeerId, Endpoint)> = self
+            .peers
+            .values()
+            .filter_map(|peer| {
+                let peer_key = peer.location_key?;
+                let endpoint = peer.descriptor.endpoint.clone();
+                if endpoint.is_empty() {
+                    return None;
+                }
+                Some((peer_key ^ key, peer.descriptor.id, endpoint))
+            })
+            .collect();
+        targets.sort_by_key(|(distance, _, _)| *distance);
+        targets.truncate(LOCATE_FANOUT);
+        if targets.is_empty() {
+            return;
+        }
+        let origin = self.local_descriptor(now);
+        for (_, id, endpoint) in targets {
+            self.queue_control_band(
+                Some(id),
+                endpoint,
+                Body::Locate {
+                    origin: origin.clone(),
+                    key,
+                    ttl: LOCATE_TTL,
+                },
+                Some(Tier::Gossip),
+                now,
+            );
+        }
     }
 
     fn peer_effective_position(peer: &PeerState) -> Vec3 {
@@ -1070,7 +1126,8 @@ impl Node {
             Body::Gossip { .. }
             | Body::GossipRequest
             | Body::BootstrapResponse { .. }
-            | Body::BootstrapRequest => Tier::Gossip,
+            | Body::BootstrapRequest
+            | Body::Locate { .. } => Tier::Gossip,
             _ => Tier::None,
         };
         if download_tier != Tier::None {
@@ -1247,6 +1304,52 @@ impl Node {
                 }
                 events.push(NodeEvent::BootstrapResult { peers: count });
                 self.queue_candidate_hellos(now);
+            }
+            Body::Locate { origin, key, ttl } => {
+                if origin.id != from {
+                    return;
+                }
+                let my_distance = self.location_key ^ key;
+                let mut closer: Vec<(u64, PeerId, Endpoint)> = self
+                    .peers
+                    .values()
+                    .filter_map(|peer| {
+                        if peer.descriptor.id == from || peer.descriptor.id == origin.id {
+                            return None;
+                        }
+                        let peer_key = peer.location_key?;
+                        let distance = peer_key ^ key;
+                        if distance >= my_distance {
+                            return None;
+                        }
+                        let endpoint = peer.descriptor.endpoint.clone();
+                        if endpoint.is_empty() {
+                            return None;
+                        }
+                        Some((distance, peer.descriptor.id, endpoint))
+                    })
+                    .collect();
+                closer.sort_by_key(|(distance, _, _)| *distance);
+                closer.truncate(LOCATE_FANOUT);
+                if ttl > 1 && !closer.is_empty() {
+                    for (_, id, endpoint) in closer {
+                        self.queue_control_band(
+                            Some(id),
+                            endpoint,
+                            Body::Locate {
+                                origin: origin.clone(),
+                                key,
+                                ttl: ttl - 1,
+                            },
+                            Some(Tier::Gossip),
+                            now,
+                        );
+                    }
+                } else if self.add_candidate(origin, now) {
+                    // We are the closest known peer: connect back to the
+                    // announcer so the location neighbourhood becomes real.
+                    self.queue_candidate_hellos(now);
+                }
             }
             Body::Ping { nonce } => {
                 self.queue_control(Some(from), reply_addr, Body::Pong { nonce }, now);
@@ -1444,6 +1547,7 @@ impl Node {
             let peer = PeerState {
                 descriptor,
                 position_override: None,
+                location_key: None,
                 distance: self.position.distance(position),
                 send_tier: Tier::None,
                 recv_tier: Tier::None,

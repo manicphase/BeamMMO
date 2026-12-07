@@ -150,6 +150,14 @@ pub enum Body {
     PunchAck {
         nonce: u64,
     },
+    /// Location announcement routed toward the peers whose quadtree keys are
+    /// closest to the announcer's location. The terminal peers add `origin` as
+    /// a candidate and bootstrap directly to it.
+    Locate {
+        origin: PeerDescriptor,
+        key: u64,
+        ttl: u8,
+    },
 }
 
 /// The unit of transport. Every message carries its owner's positional data.
@@ -292,6 +300,12 @@ fn encode_body(w: &mut Writer, body: &Body) {
             w.u32(n as u32);
             w.fixed(&frame[..n]);
         }
+        Body::Locate { origin, key, ttl } => {
+            w.u8(17);
+            encode_descriptor(w, origin);
+            w.u64(*key);
+            w.u8(*ttl);
+        }
         Body::UdpProbe { nonce } => {
             w.u8(13);
             w.u64(*nonce);
@@ -375,6 +389,11 @@ fn decode_body(r: &mut Reader<'_>) -> Result<Body, DecodeError> {
         }),
         15 => Ok(Body::Punch { nonce: r.u64()? }),
         16 => Ok(Body::PunchAck { nonce: r.u64()? }),
+        17 => Ok(Body::Locate {
+            origin: decode_descriptor(r)?,
+            key: r.u64()?,
+            ttl: r.u8()?,
+        }),
         tag => Err(DecodeError(format!("unknown body tag {tag}"))),
     }
 }
@@ -642,6 +661,11 @@ mod tests {
                 },
             )
             .encode(),
+        });
+        roundtrip(Body::Locate {
+            origin: descriptor(),
+            key: 0x1234_5678_9abc,
+            ttl: 4,
         });
         roundtrip(Body::UdpProbe { nonce: 5 });
         roundtrip(Body::UdpProbeReply {

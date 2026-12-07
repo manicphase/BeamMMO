@@ -369,6 +369,7 @@ struct Agent {
     next_world_resync: u64,
     next_position_keyframe: u64,
     next_anchor_broadcast: u64,
+    next_location_announce: u64,
     last_game_packet_ms: u64,
     game_packets: u32,
     game_packet_window_ms: u64,
@@ -882,6 +883,7 @@ impl Agent {
             next_world_resync: 0,
             next_position_keyframe: 0,
             next_anchor_broadcast: 0,
+            next_location_announce: 0,
             last_game_packet_ms: 0,
             game_packets: 0,
             game_packet_window_ms: 0,
@@ -1161,6 +1163,14 @@ impl Agent {
                         Tier::LowFreq,
                         true,
                     );
+                }
+            }
+            if self.now >= self.next_location_announce {
+                self.next_location_announce = self.now + 5_000;
+                self.refresh_all_peer_node_positions();
+                if let Some(key) = self.local_location_key() {
+                    self.node.set_location_key(key);
+                    self.node.announce_location(key);
                 }
             }
             if self.now >= self.next_world_resync {
@@ -2324,6 +2334,7 @@ impl Agent {
     fn handle_node_event(&mut self, event: NodeEvent) {
         match event {
             NodeEvent::Discovered { id, distance, .. } => {
+                self.refresh_peer_node_position(id);
                 if self.cfg.verbose {
                     println!(
                         "[p2p] discovered {id} at {distance:.0}m (tier {})",
@@ -3053,6 +3064,53 @@ impl Agent {
             .count()
     }
 
+    fn location_key_cells(x: u32, y: u32) -> u64 {
+        let mut key = 0u64;
+        for bit in 0..22 {
+            key |= (((x >> bit) & 1) as u64) << (bit * 2);
+            key |= (((y >> bit) & 1) as u64) << (bit * 2 + 1);
+        }
+        key
+    }
+
+    fn location_key_from_latlon(lat: f64, lon: f64) -> u64 {
+        let n = (1u32 << 22) - 1;
+        let x = (((lon + 180.0) / 360.0).clamp(0.0, 1.0) * n as f64) as u32;
+        let y = (((lat + 90.0) / 180.0).clamp(0.0, 1.0) * n as f64) as u32;
+        Self::location_key_cells(x, y)
+    }
+
+    fn location_key_from_local(x: f32, y: f32) -> u64 {
+        let offset = (1i64 << 21) as f64;
+        let max = ((1i64 << 22) - 1) as f64;
+        let cx = ((x as f64 / 10.0).floor() + offset).clamp(0.0, max) as u32;
+        let cy = ((y as f64 / 10.0).floor() + offset).clamp(0.0, max) as u32;
+        Self::location_key_cells(cx, cy)
+    }
+
+    fn location_key_for(&self, position: crate::math::Vec3, anchor: Option<(f64, f64)>) -> u64 {
+        if let Some((lat, lon)) = anchor {
+            let (glat, glon, _) = geodesy::Anchor::new(lat, lon).world_to_geodetic(
+                position.x as f64,
+                position.y as f64,
+                position.z as f64,
+            );
+            Self::location_key_from_latlon(glat, glon)
+        } else {
+            Self::location_key_from_local(position.x, position.y)
+        }
+    }
+
+    fn local_location_key(&self) -> Option<u64> {
+        let position = self
+            .local_positions
+            .values()
+            .filter_map(|json| beam::extract_pos(json))
+            .find(|pos| pos.iter().all(|value| value.is_finite()))?;
+        let p = crate::math::Vec3::new(position[0], position[1], position[2]);
+        Some(self.location_key_for(p, self.local_anchor))
+    }
+
     /// Convert a peer's advertised raw position into this agent's local Earth
     /// frame. The node's descriptor remains raw on the wire; only distance and
     /// tier decisions use the override.
@@ -3061,12 +3119,17 @@ impl Agent {
             return;
         };
         let remote_anchor = self.remotes.get(&owner).and_then(|player| player.anchor);
-        let Some((local_lat, local_lon)) = self.local_anchor else {
+        let (Some((local_lat, local_lon)), Some((remote_lat, remote_lon))) =
+            (self.local_anchor, remote_anchor)
+        else {
+            // Standard maps have no anchors, but still get a local-map key.
+            let key = if self.local_anchor.is_none() && remote_anchor.is_none() {
+                Some(self.location_key_for(raw, None))
+            } else {
+                None
+            };
             self.node.set_peer_position_override(owner, None);
-            return;
-        };
-        let Some((remote_lat, remote_lon)) = remote_anchor else {
-            self.node.set_peer_position_override(owner, None);
+            self.node.set_peer_location_key(owner, key);
             return;
         };
         let (x, y, z) = geodesy::transform_world_position(
@@ -3078,10 +3141,14 @@ impl Agent {
             local_lat,
             local_lon,
         );
-        self.node.set_peer_position_override(
-            owner,
-            Some(crate::math::Vec3::new(x as f32, y as f32, z as f32)),
-        );
+        let effective = crate::math::Vec3::new(x as f32, y as f32, z as f32);
+        self.node.set_peer_position_override(owner, Some(effective));
+        let key = match (self.local_anchor, remote_anchor) {
+            (Some(_), Some((rlat, rlon))) => Some(self.location_key_for(raw, Some((rlat, rlon)))),
+            (None, None) => Some(self.location_key_for(raw, None)),
+            _ => None,
+        };
+        self.node.set_peer_location_key(owner, key);
     }
 
     fn refresh_all_peer_node_positions(&mut self) {
