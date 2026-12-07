@@ -16,82 +16,28 @@ by the real [BeamMP-Server](https://github.com/BeamMP/BeamMP-Server),
 [BeamMP-Launcher](https://github.com/BeamMP/BeamMP-Launcher) and
 [BeamMP client](https://github.com/BeamMP/BeamMP-client) sources (AGPL-3.0).
 
-> **Verified against the real BeamMP Launcher v2.8.1 / BeamNG.drive 0.40.6.0**:
-> two agents behind two real launchers exchange spawns and position updates, and
-> the launcher's handshake, UDP magic, map and sync packets all match. See
-> [Testing](#testing).
-
 > **Default lobby:** session key `italy`, map `/levels/italy/info.json`.
 > These are the agent defaults, and the guest start scripts use them.
 
-**Added on top of the original engine**
+### Dashboard
 
-* **Live web dashboard** at `http://127.0.0.1:8420/` (peers, directional tiers,
-  per-radius bandwidth, fast paths, relay, NAT, cache, vehicle state and recent
-  events).
-* **Directional bandwidth targets** (`--upload-bps`, `--download-bps`) with three
-  dynamic radii per direction. Each of the six radii receives one third of its
-  direction's target and grows/shrinks to move one player at a time.
-* **Automatic port forwarding** with NAT-PMP and UPnP IGD, plus STUN for external
-  address discovery.
-* **UDP hole punching** for a direct position-data fast path; reliable spawns,
-  deletes and chat stay on TCP/relay.
-* **Persistent peer cache** so a restart can reconnect without a seed.
-* **Public VPS hub** (`beam-p2p-hub`): bootstrap seed, HTTP bootstrap/account
-  API, and an optional **private proxy** that hides a player's IP by relaying
-  every peer frame through the hub. Accounts for the proxy are toggleable at
-  runtime.
+The dependency-free dashboard at `http://127.0.0.1:8420/` provides:
 
-### Dashboard session & bandwidth controls
+* live peers, directional tiers, all six radii, fast paths, relay/NAT state,
+  cache, vehicles, DHT routing details and recent events;
+* session key/map, network ports, upload/download targets, and the render cap;
+* a shareable bootstrap address, runtime bootstrap entry, and public-access
+  action;
+* fixed-height scrolling tables for peers and the player roster.
 
-The dashboard's **Public session by level** panel lists BeamNG levels. A public
-session uses the level's own name as its key (`italy`, `gridmap_v2`, …). Tick
-**Use a different key for a private session** to enter a custom key; that
-session is not keyed by the level name and is effectively private-by-key.
-Switching restarts the agent so the new key/map takes effect, and BeamMP
-reconnects to the new level. Public sessions are level-keyed, not discovered
-from a central directory.
+The render cap defaults to **8** remote cars (`0` = all). **Auto-adjust rendered
+cars** is optional and targets an adjustable game-update rate. The same controls
+are available through `POST /api/session`, `/api/bandwidth`, `/api/render` and
+`/api/render/auto`; the CLI options are `--max-render-cars`, `--auto-render` and
+`--no-auto-render`.
 
-The dashboard opens automatically in the default browser when the agent starts
-on a desktop session. Use `--no-open-dashboard` for headless hosts or VPS seeds.
-The top **Quick start** panel shows the exact Direct Connect address, the current
-seed/key and a copyable invite command. The **Lag** card uses the live BeamMP
-game packet feed rather than BeamNG's sporadic log samples: it reports game feed
-age and packets/second, plus the oldest peer update. It shows **GAME STALL** if
-no game packet arrives for 1.5s, **GAME SLOW** below 8 packets/s, and **PEER LAG**
-when the oldest peer update is over 3s. The FPS card still shows the latest
-`fps = …` sample from `beamng.log`, with its age, but that log is not continuous. Its **Launch BeamMP** button starts the
-bundled launcher (auto-detected next to the agent, in the standard BeamMP install
-location, or via `--beammp-launcher` / `BEAMMP_LAUNCHER`). The button is disabled
-while BeamMP is already running/connected.
-
-The **Dynamic radii & bandwidth** panel exposes live upload and download targets
-in KiB/s. They are applied without restarting; each direction's target is split
-equally across its three radii. The same panel has a **Max cars to render**
-control: 0 means all active remote cars, otherwise only the nearest that many
-remote vehicles are spawned into the local game. The default starts at **one
-car**. **Auto-adjust rendered cars**
-is on by default and targets an adjustable number of game updates per second
-(default 50): below 90% of the target it removes one car, above 110% it adds one
-until all active cars are rendered. The target and toggle are also exposed via
-`POST /api/render/auto` with `{"enabled":true,"target_ups":50}`. The selection is re-evaluated
-every two seconds, and the player roster shows how many cars each peer has
-rendered. Lowering the cap removes the farthest cars; raising it injects waiting
-cars. The API endpoints are `POST /api/session`
-with `{"key":"...","map":"/levels/<level>/info.json"}`, `POST /api/bandwidth`
-with `{"upload_bps":…,"download_bps":…}` (bytes/second), and `POST /api/render`
-with `{"max_cars":N}`. The CLI option is `--max-render-cars N` (default 8; 0 = all).
-
-### BeamMP event-queue auto-apply
-
-BeamMP's client only auto-applies its vehicle/event queue while the player is
-below `queueApplySpeed` (2 m/s by default). While driving, new players wait
-behind the in-game **Events queued** button. The agent installs a separate
-BeamNG extension at
-`mods/unpacked/beammo_autoqueue/` which calls
-`MPVehicleGE.applyQueuedEvents()` every 250 ms regardless of speed. It is a
-separate mod, so the BeamMP Launcher does not overwrite it. This removes the
-manual join/queue button without forking the BeamMP client.
+There is no built-in game/launcher button in the dashboard; launch BeamNG through
+the BeamMP Launcher or the installed desktop entry.
 
 ---
 
@@ -155,9 +101,14 @@ manual join/queue button without forking the BeamMP client.
   slots with the nearest low-frequency/gossip peers, and keeps the rest as
   promotable fallbacks.
 * **Gossip, not broadcast.** Every 2 s a node sends a small peer list to a few
-  active neighbours (deterministic, rotating fan-out). The seed/host also
-  answers `BootstrapRequest`, so one `--seed` address and one `--key` is all a
-  newcomer needs.
+  active neighbours (deterministic, rotating fan-out). Every peer answers
+  `BootstrapRequest`, so one `--seed` address and one `--key` is all a newcomer
+  needs.
+* **Location-aware DHT bootstrap.** Each peer derives a 44-bit quadtree key from
+  its map-local position (or Earth lat/lon) and announces it every 5 s. A
+  `Locate` message is forwarded only toward peers with keys closer to the
+  announcer; terminal peers dial the announcer directly. This adds nearby
+  peer discovery without changing the distance-band data plane.
 * **NAT fallback by relay.** If a direct handshake does not complete, the
   candidates' hellos and all later frames are tunnelled through the seed as
   `Body::Relay { to, frame }`. The seed only forwards one hop, only to peers it
@@ -238,7 +189,7 @@ cargo build --release
 
 Run the tests (unit + in-memory swarm + real-TCP/UDP agent tests, including NAT
 relay, hole punching, the peer cache, directional bandwidth adaptation, the public
-hub/private proxy and the web APIs — 74 tests):
+hub/private proxy and the web APIs):
 
 ```bash
 cargo test
@@ -287,7 +238,7 @@ The normal test suite also covers:
 * the peer-cache file format and a full stop/restart with `--seed` omitted;
 * the dashboard page, `/api/status`, `/healthz` and 404 handling.
 
-## Quick start (LAN, same machine or same network)
+## Getting started (LAN, same machine or same network)
 
 Host:
 
@@ -530,6 +481,8 @@ with `POST /api/admin/revoke {"name":"alice"}`.
 | `--band-adaptation` | on | Re-enable adaptive radii (default). |
 | `--max-peers <N>` | `24` | Max active P2P peers. |
 | `--max-players <N>` | `32` | Max players reported to the game. |
+| `--max-render-cars <N>` | `8` | Max remote cars spawned into the local game (`0` = all). |
+| `--auto-render` / `--no-auto-render` | on | Auto-adjust the render cap from game update rate. |
 | `--radii <RT,LF,GOSSIP>` | `150,650,1600` | Initial radii for both directions. |
 
 ## Health checks
@@ -542,12 +495,14 @@ The dashboard at `http://127.0.0.1:8420/` refreshes once a second and shows:
 * the relay seed, cache path/entries and local vehicles;
 * the NAT panel: UPnP/NAT-PMP result, external address and mapped ports;
 * a **Bootstrap & internet** panel with:
-  * your shareable `--seed` address and a copy button;
-  * a field to paste another player's bootstrap address at runtime;
-  * an **Open to internet** action that enables bootstrap/relay and requests
-    UPnP/NAT-PMP/STUN port mapping;
+  * your shareable P2P address and a copy button;
+  * a field to paste another peer's bootstrap address at runtime;
+  * a **Make server public** action with explicit LAN/public/private state;
+* a **DHT location routing** panel with the local key and Locate/bootstrap
+  counters, plus per-peer keys;
 * recent events (launcher, relay, promotion/demotion, fast paths, NAT, cache,
-  bootstrap additions and public-mapping requests).
+  bootstrap additions, public-mapping requests and DHT announcements/Locate
+  hops).
 
 The same data is available as JSON at `/api/status`; `/healthz` returns `ok`.
 The dashboard's bootstrap actions are plain local HTTP endpoints:
@@ -595,7 +550,7 @@ rate, one-third budget and utilisation bar.
 | Direct connections always relay | Normal behind NAT. For a direct path, forward the P2P TCP port and set `--public-endpoint`. |
 | Port already in use | Another agent/BeamMP server is using `--port`, `--p2p-port`, `--p2p-udp-port` or `--web-port`; change them. To run multiple agents on one machine, pass `--p2p-port 0 --p2p-udp-port 0`. |
 | Dashboard unavailable | Another agent already has port 8420, or `--no-web` is set. Use `--web-port 0`/another port. |
-| No external mapping | The router may not support UPnP/NAT-PMP (common on locked-down or ISP routers). The dashboard's **Open to internet** action is best-effort; forward TCP/UDP manually and use `--public-endpoint`. STUN still shows the external IP. |
+| No external mapping | The router may not support UPnP/NAT-PMP (common on locked-down or ISP routers). The dashboard's **Make server public** action is best-effort; forward TCP/UDP manually and use `--public-endpoint`. STUN still shows the external IP. |
 | Public address shows, but external connection times out | The router mapping exists but the **host firewall** is blocking the P2P port. With UFW: `sudo ufw allow <p2p-port>/tcp`, `sudo ufw allow <p2p-udp-port>/udp`, `sudo ufw reload`. Check with `sudo ufw status verbose`. |
 | Pasted a bootstrap but no peers | Both agents need the same `--key` and `--map`; the pasted address must be the other agent's **P2P** endpoint, not its game port. Check the other agent's dashboard share address and its NAT/public reachability. |
 | UDP path never establishes | Symmetric NAT, or the seed's UDP port is blocked. Relaying still works; check the dashboard's UDP badges. |
@@ -620,9 +575,10 @@ rate, one-third budget and utilisation bar.
   path is unavailable (symmetric NAT, private mode) positions fall back to TCP
   or relay. Fine for normal play; a future transport could make UDP the primary
   position path.
-* **One-hop relay.** A peer must be able to reach *some* seed directly. There is
-  no multi-hop routing/DHT yet; the key is a session separator, not a routing
-  key.
+* **Locality bootstrap, not full DHT routing.** Location keys direct `Locate`
+  announcements toward nearby peers, but the session key remains a separator,
+  not a content-addressed routing key. Reliable traffic still uses one-hop
+  direct/relay paths.
 * **Trusted gossip.** A malicious peer can lie about its position/radii. The
   engine clamps radii and caps fan-out/connection counts, but there is no
   proof-of-location.
@@ -655,32 +611,6 @@ rate, one-third budget and utilisation bar.
 * **Player names are reduced to printable ASCII** (and may not contain `:` or
   `,`) because that is what BeamMP's client-side spawn/player-list parsers
   accept. Other characters become `_`.
-
-## Mapping to the original plan
-
-| Plan requirement | Where |
-| --- | --- |
-| New folder for server logic | this crate (`p2p-engine`) |
-| Peers act as servers, self-managed handoffs | `Node`, `plan_connections`, directional tiers |
-| Three dynamic radii | `Radii`, `Tier` |
-| Six dynamic radii (upload + download) | `DynamicRadii`, `BandConfig` |
-| Public webserver for a VPS | `hub`, `src/bin/beam-p2p-hub.rs` |
-| Hide a player's IP / proxy traffic | `private_mode`, `PeerDescriptor::relay_only`, `Body::Relay` |
-| Toggleable account requirement | `AccountStore`, `/api/admin/config` |
-| Bootstrap through the web server | `/api/bootstrap`, hub seed |
-| One third of bandwidth per radius | `DynamicRadii::budget_per_band` |
-| Shrink to move a player outward | `farthest_in_band` + `shrink_boundary` |
-| Grow to include a player | `nearest_outside_band` + projected-fit check |
-| Respect other peers' radii | `min(our direction, their consent direction)` |
-| All messages carry positional data | `Envelope.position`, `Envelope::encode` |
-| Interchangeable connection objects | `transport::Transport`, in-memory/UDP/TCP |
-| Bootstrap with one address + key | `--seed`, `session_id(key|map)` |
-| Keys only separate sessions/maps | `session_id`, never sent |
-| NAT resilience (needed in practice) | `Body::Relay`, `Inbound::reply`, `Transport::learn` |
-| Direct path for real-time data | UDP fast path, `Body::Punch`/`UdpProbe`, fast-path stats |
-| Automatic reachability | `agent::nat` (NAT-PMP, UPnP IGD, STUN) |
-| Reconnect without a seed | `agent::peers` cache + cached bootstrap candidates |
-| Debug/observability | `agent::web` dashboard and `/api/status` |
 
 ## Licence
 
