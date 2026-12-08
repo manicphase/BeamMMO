@@ -230,10 +230,6 @@ pub fn spawn(session: u64, announce_port: u16) -> Handle {
                 .collect();
             frontier.sort_by(|a, b| dist_cmp(&a.2, &b.2));
             frontier.truncate(ALPHA);
-            if frontier.is_empty() {
-                thread::sleep(Duration::from_millis(50));
-                continue;
-            }
             for (addr, _, _) in frontier {
                 queried.insert(addr);
                 tid = tid.wrapping_add(1);
