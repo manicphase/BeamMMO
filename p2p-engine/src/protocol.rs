@@ -158,6 +158,15 @@ pub enum Body {
         key: u64,
         ttl: u8,
     },
+    /// Kademlia lookup for peers close to `target`.
+    FindNode {
+        target: u64,
+    },
+    /// Closest contacts known by the responder, with their location keys.
+    FindNodeResponse {
+        target: u64,
+        peers: Vec<(u64, PeerDescriptor)>,
+    },
 }
 
 /// The unit of transport. Every message carries its owner's positional data.
@@ -306,6 +315,19 @@ fn encode_body(w: &mut Writer, body: &Body) {
             w.u64(*key);
             w.u8(*ttl);
         }
+        Body::FindNode { target } => {
+            w.u8(18);
+            w.u64(*target);
+        }
+        Body::FindNodeResponse { target, peers } => {
+            w.u8(19);
+            w.u64(*target);
+            w.u16(peers.len().min(32) as u16);
+            for (key, descriptor) in peers.iter().take(32) {
+                w.u64(*key);
+                encode_descriptor(w, descriptor);
+            }
+        }
         Body::UdpProbe { nonce } => {
             w.u8(13);
             w.u64(*nonce);
@@ -394,6 +416,19 @@ fn decode_body(r: &mut Reader<'_>) -> Result<Body, DecodeError> {
             key: r.u64()?,
             ttl: r.u8()?,
         }),
+        18 => Ok(Body::FindNode { target: r.u64()? }),
+        19 => {
+            let target = r.u64()?;
+            let count = r.u16()? as usize;
+            if count > 32 {
+                return Err(DecodeError("too many FindNode peers".into()));
+            }
+            let mut peers = Vec::with_capacity(count);
+            for _ in 0..count {
+                peers.push((r.u64()?, decode_descriptor(r)?));
+            }
+            Ok(Body::FindNodeResponse { target, peers })
+        }
         tag => Err(DecodeError(format!("unknown body tag {tag}"))),
     }
 }
@@ -666,6 +701,13 @@ mod tests {
             origin: descriptor(),
             key: 0x1234_5678_9abc,
             ttl: 4,
+        });
+        roundtrip(Body::FindNode {
+            target: 0x1234_5678_9abc,
+        });
+        roundtrip(Body::FindNodeResponse {
+            target: 0x1234_5678_9abc,
+            peers: vec![(0x42, descriptor())],
         });
         roundtrip(Body::UdpProbe { nonce: 5 });
         roundtrip(Body::UdpProbeReply {

@@ -1053,6 +1053,11 @@ impl Agent {
             } else {
                 self.now.saturating_sub(dht_stats.last_announce_ms)
             },
+            buckets: dht_stats.buckets,
+            non_empty_buckets: dht_stats.non_empty_buckets,
+            contacts: dht_stats.contacts,
+            findnode_sent: dht_stats.findnode_sent,
+            findnode_received: dht_stats.findnode_received,
         };
         let local_position = self.local_game_position();
         dashboard.peers = self

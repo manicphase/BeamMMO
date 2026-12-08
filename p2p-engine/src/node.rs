@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::dht::{self, RoutingTable};
 use crate::identity::{fnv1a64, PeerId};
 use crate::interest::{
     may_share, plan_connections, select_gossip_targets, BandConfig, BandSnapshot, Direction,
@@ -175,6 +176,11 @@ pub struct DhtStats {
     pub forwarded: u64,
     pub bootstraps: u64,
     pub last_announce_ms: u64,
+    pub buckets: usize,
+    pub non_empty_buckets: usize,
+    pub contacts: usize,
+    pub findnode_sent: u64,
+    pub findnode_received: u64,
 }
 
 /// Events surfaced to the game/application layer.
@@ -391,6 +397,13 @@ impl TokenBucket {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DhtLookup {
+    target: u64,
+    queried: std::collections::HashSet<PeerId>,
+    started_ms: u64,
+}
+
 /// A peer-to-peer node. Every participant runs one of these; there is no
 /// authoritative server after bootstrap.
 pub struct Node {
@@ -410,11 +423,16 @@ pub struct Node {
     config: NodeConfig,
     position: Vec3,
     location_key: u64,
+    routing: RoutingTable,
+    known_keys: HashMap<PeerId, u64>,
+    dht_lookup: Option<DhtLookup>,
     locate_announcements: u64,
     locate_messages: u64,
     locate_received: u64,
     locate_forwarded: u64,
     locate_bootstraps: u64,
+    findnode_sent: u64,
+    findnode_received: u64,
     last_locate_announce: u64,
     upload_radii: DynamicRadii,
     download_radii: DynamicRadii,
@@ -476,11 +494,16 @@ impl Node {
             config,
             position: Vec3::ZERO,
             location_key: 0,
+            routing: RoutingTable::new(),
+            known_keys: HashMap::new(),
+            dht_lookup: None,
             locate_announcements: 0,
             locate_messages: 0,
             locate_received: 0,
             locate_forwarded: 0,
             locate_bootstraps: 0,
+            findnode_sent: 0,
+            findnode_received: 0,
             last_locate_announce: 0,
             upload_radii,
             download_radii,
@@ -579,12 +602,115 @@ impl Node {
     }
 
     pub fn set_location_key(&mut self, key: u64) {
-        self.location_key = key;
+        self.location_key = key & dht::KEY_MASK;
+        self.routing.set_local(self.location_key);
+        self.rebuild_routing();
     }
 
     pub fn set_peer_location_key(&mut self, id: PeerId, key: Option<u64>) {
         if let Some(peer) = self.peers.get_mut(&id) {
             peer.location_key = key;
+            match key {
+                Some(key) => {
+                    self.known_keys.insert(id, key & dht::KEY_MASK);
+                    self.routing.upsert(id, key & dht::KEY_MASK, self.now);
+                }
+                None => {
+                    self.known_keys.remove(&id);
+                    self.routing.remove(id);
+                }
+            }
+        }
+    }
+
+    fn rebuild_routing(&mut self) {
+        let local = self.location_key;
+        self.routing.set_local(local);
+        for peer in self.peers.values() {
+            if let Some(key) = peer.location_key {
+                self.routing
+                    .upsert(peer.descriptor.id, key & dht::KEY_MASK, self.now);
+            }
+        }
+    }
+
+    fn dht_closest(&self, target: u64, count: usize) -> Vec<(u64, PeerDescriptor)> {
+        let mut out: Vec<(u64, PeerDescriptor)> = self
+            .routing
+            .closest(target, dht::K)
+            .into_iter()
+            .filter_map(|(id, key)| {
+                let descriptor =
+                    self.peers
+                        .get(&id)
+                        .map(|peer| &peer.descriptor)
+                        .or_else(|| {
+                            self.candidates
+                                .get(&id)
+                                .map(|candidate| &candidate.descriptor)
+                        })?;
+                if descriptor.endpoint.is_empty() {
+                    return None;
+                }
+                Some((key, descriptor.clone()))
+            })
+            .collect();
+        if out.len() < count {
+            for peer in self.peers.values() {
+                if let Some(key) = peer.location_key {
+                    if !out.iter().any(|(_, d)| d.id == peer.descriptor.id)
+                        && !peer.descriptor.endpoint.is_empty()
+                    {
+                        out.push((key, peer.descriptor.clone()));
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|(key, _)| key ^ target);
+        out.truncate(count);
+        out
+    }
+
+    fn start_dht_lookup(&mut self, target: u64, now: u64) {
+        self.dht_lookup = Some(DhtLookup {
+            target,
+            queried: std::collections::HashSet::new(),
+            started_ms: now,
+        });
+        self.query_dht(now);
+    }
+
+    fn query_dht(&mut self, now: u64) {
+        let Some(lookup) = self.dht_lookup.clone() else {
+            return;
+        };
+        if lookup.queried.len() >= dht::MAX_LOOKUP_QUERIES {
+            return;
+        }
+        let target = lookup.target;
+        let mut sent = 0usize;
+        for (_, descriptor) in self.dht_closest(target, dht::K) {
+            if lookup.queried.contains(&descriptor.id) || descriptor.id == self.local_id() {
+                continue;
+            }
+            if sent >= dht::ALPHA {
+                break;
+            }
+            if descriptor.endpoint.is_empty() {
+                continue;
+            }
+            if let Some(lookup) = self.dht_lookup.as_mut() {
+                lookup.queried.insert(descriptor.id);
+            }
+            self.findnode_sent += 1;
+            self.queue_control_band(
+                Some(descriptor.id),
+                descriptor.endpoint,
+                Body::FindNode { target },
+                Some(Tier::Gossip),
+                now,
+            );
+            sent += 1;
         }
     }
 
@@ -614,6 +740,7 @@ impl Node {
         let target_count = targets.len();
         self.locate_announcements += 1;
         self.last_locate_announce = now;
+        self.start_dht_lookup(key, now);
         for (_, id, endpoint) in targets {
             self.locate_messages += 1;
             self.queue_control_band(
@@ -640,6 +767,11 @@ impl Node {
             forwarded: self.locate_forwarded,
             bootstraps: self.locate_bootstraps,
             last_announce_ms: self.last_locate_announce,
+            buckets: self.routing.bucket_count(),
+            non_empty_buckets: self.routing.non_empty_buckets(),
+            contacts: self.routing.len(),
+            findnode_sent: self.findnode_sent,
+            findnode_received: self.findnode_received,
         }
     }
 
@@ -1182,7 +1314,9 @@ impl Node {
             | Body::GossipRequest
             | Body::BootstrapResponse { .. }
             | Body::BootstrapRequest
-            | Body::Locate { .. } => Tier::Gossip,
+            | Body::Locate { .. }
+            | Body::FindNode { .. }
+            | Body::FindNodeResponse { .. } => Tier::Gossip,
             _ => Tier::None,
         };
         if download_tier != Tier::None {
@@ -1422,6 +1556,68 @@ impl Node {
                     forwarded: forwarded_count,
                     terminal,
                 });
+            }
+            Body::FindNode { target } => {
+                let peers = self
+                    .dht_closest(target, dht::K)
+                    .into_iter()
+                    .filter(|(_, descriptor)| descriptor.id != from)
+                    .collect::<Vec<_>>();
+                self.queue_control_band(
+                    Some(from),
+                    reply_addr,
+                    Body::FindNodeResponse { target, peers },
+                    Some(Tier::Gossip),
+                    now,
+                );
+            }
+            Body::FindNodeResponse { target, peers } => {
+                self.findnode_received += 1;
+                let active_lookup =
+                    self.dht_lookup.as_ref().map(|lookup| lookup.target) == Some(target);
+                for (key, descriptor) in peers {
+                    if descriptor.id == self.local_id() || descriptor.id == from {
+                        continue;
+                    }
+                    let id = descriptor.id;
+                    self.known_keys.insert(id, key & dht::KEY_MASK);
+                    self.add_candidate(descriptor.clone(), now);
+                    if let Some(peer) = self.peers.get_mut(&id) {
+                        peer.location_key = Some(key & dht::KEY_MASK);
+                    }
+                    self.routing.upsert(id, key & dht::KEY_MASK, now);
+                }
+                if active_lookup {
+                    // Iterative Kademlia step: ask newly returned contacts that
+                    // are closer than the current frontier.
+                    let mut sent = 0usize;
+                    for (_, descriptor) in self.dht_closest(target, dht::K) {
+                        if sent >= dht::ALPHA {
+                            break;
+                        }
+                        let already = self
+                            .dht_lookup
+                            .as_ref()
+                            .map(|lookup| lookup.queried.contains(&descriptor.id))
+                            .unwrap_or(true);
+                        if already || descriptor.id == from || descriptor.endpoint.is_empty() {
+                            continue;
+                        }
+                        if let Some(lookup) = self.dht_lookup.as_mut() {
+                            lookup.queried.insert(descriptor.id);
+                        }
+                        self.findnode_sent += 1;
+                        self.queue_control_band(
+                            Some(descriptor.id),
+                            descriptor.endpoint,
+                            Body::FindNode { target },
+                            Some(Tier::Gossip),
+                            now,
+                        );
+                        sent += 1;
+                    }
+                }
+                self.queue_candidate_hellos(now);
             }
             Body::Ping { nonce } => {
                 self.queue_control(Some(from), reply_addr, Body::Pong { nonce }, now);

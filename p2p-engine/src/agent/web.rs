@@ -137,6 +137,11 @@ pub struct DhtInfo {
     pub forwarded: u64,
     pub bootstraps: u64,
     pub last_announce_age_ms: u64,
+    pub buckets: usize,
+    pub non_empty_buckets: usize,
+    pub contacts: usize,
+    pub findnode_sent: u64,
+    pub findnode_received: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -297,14 +302,19 @@ impl Dashboard {
         ));
         let dht = &self.dht;
         out.push_str(&format!(
-            "\"dht\":{{\"location_key\":\"{}\",\"announcements\":{},\"locate_messages\":{},\"received\":{},\"forwarded\":{},\"bootstraps\":{},\"last_announce_age_ms\":{}}},",
+            "\"dht\":{{\"location_key\":\"{}\",\"announcements\":{},\"locate_messages\":{},\"received\":{},\"forwarded\":{},\"bootstraps\":{},\"last_announce_age_ms\":{},\"buckets\":{},\"non_empty_buckets\":{},\"contacts\":{},\"findnode_sent\":{},\"findnode_received\":{}}},",
             escape_json(&dht.location_key),
             dht.announcements,
             dht.locate_messages,
             dht.received,
             dht.forwarded,
             dht.bootstraps,
-            dht.last_announce_age_ms
+            dht.last_announce_age_ms,
+            dht.buckets,
+            dht.non_empty_buckets,
+            dht.contacts,
+            dht.findnode_sent,
+            dht.findnode_received
         ));
         out.push_str("\"relay_hubs\":[");
         for (index, hub) in self.relay_hubs.iter().enumerate() {
@@ -1498,6 +1508,9 @@ function render(d) {
     card('Locate msgs sent', esc(dht.locate_messages || 0), 'queued'),
     card('Received / forwarded', `${esc(dht.received || 0)} / ${esc(dht.forwarded || 0)}`),
     card('Bootstrap dials', esc(dht.bootstraps || 0), 'terminal hops'),
+    card('Kademlia buckets', `${esc(dht.non_empty_buckets || 0)} / ${esc(dht.buckets || 0)}`, 'non-empty / total'),
+    card('Routing contacts', esc(dht.contacts || 0), 'stored peers'),
+    card('FindNode', `${esc(dht.findnode_sent || 0)} / ${esc(dht.findnode_received || 0)}`, 'sent / received'),
     card('Last announce', `${esc(dht.last_announce_age_ms || 0)} ms ago`),
   ].join('');
 

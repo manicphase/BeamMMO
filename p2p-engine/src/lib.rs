@@ -50,6 +50,7 @@
 //! frames.
 
 pub mod agent;
+pub mod dht;
 pub mod hub;
 pub mod identity;
 pub mod interest;
