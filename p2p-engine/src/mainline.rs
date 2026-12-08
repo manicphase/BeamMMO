@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -35,6 +36,7 @@ pub struct Stats {
 pub struct Handle {
     pub rx: Receiver<SocketAddr>,
     pub stats: Arc<Mutex<Stats>>,
+    pub stop: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -316,5 +318,5 @@ pub fn spawn(session: u64, announce_port: u16) -> Handle {
             thread::sleep(Duration::from_millis(50));
         }
     });
-    Handle { rx, stats }
+    Handle { rx, stats, stop }
 }

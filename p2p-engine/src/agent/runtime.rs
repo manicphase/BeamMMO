@@ -348,6 +348,7 @@ struct Agent {
     nat_rx: Receiver<NatReport>,
     bt_dht_rx: Option<Receiver<std::net::SocketAddr>>,
     bt_dht_stats: Option<std::sync::Arc<std::sync::Mutex<crate::mainline::Stats>>>,
+    bt_dht_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Request another public port-mapping attempt.
     nat_cmd_tx: mpsc::Sender<ForwardRequest>,
     nat_pending: bool,
@@ -450,11 +451,11 @@ impl Agent {
 
         let full_key = cfg.server_key();
         let session = session_id(&full_key);
-        let (bt_dht_rx, bt_dht_stats) = if cfg.bt_dht && !cfg.private_mode {
+        let (bt_dht_rx, bt_dht_stats, bt_dht_stop) = if cfg.bt_dht && !cfg.private_mode {
             let h = crate::mainline::spawn(session, p2p_port);
-            (Some(h.rx), Some(h.stats))
+            (Some(h.rx), Some(h.stats), Some(h.stop))
         } else {
-            (None, None)
+            (None, None, None)
         };
         let mut node_config = NodeConfig::new(session);
         node_config.upload_radii = cfg.upload_radii();
@@ -873,6 +874,7 @@ impl Agent {
             nat_rx,
             bt_dht_rx,
             bt_dht_stats,
+            bt_dht_stop,
             nat_cmd_tx,
             nat_pending,
             nat_reported: false,
@@ -1953,6 +1955,20 @@ impl Agent {
         }
     }
 
+    fn restart_bt_dht(&mut self, session: u64) {
+        if let Some(stop) = self.bt_dht_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.bt_dht_rx = None;
+        self.bt_dht_stats = None;
+        if self.cfg.bt_dht && !self.cfg.private_mode {
+            let h = crate::mainline::spawn(session, self.p2p_port);
+            self.bt_dht_rx = Some(h.rx);
+            self.bt_dht_stats = Some(h.stats);
+            self.bt_dht_stop = Some(h.stop);
+        }
+    }
+
     fn swap_swarm(&mut self) -> Result<(), String> {
         // Remember every TCP endpoint seen in the old swarm. The new node will
         // dial these peers; the P2P session handshake rejects peers that are on
@@ -2033,6 +2049,7 @@ impl Agent {
         self.p2p_port = p2p_port;
         self.fast_udp_port = fast_udp_port;
         self.public_endpoint = public;
+        self.restart_bt_dht(session);
         self.next_pid = 1;
         self.next_vid = 1;
         self.traffic_relay = None;
