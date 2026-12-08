@@ -1,11 +1,11 @@
 # Kademlia routing
 
-Implemented a proper Kademlia-style node-discovery layer on top of the 44-bit
+Implemented a proper Kademlia-style node-discovery layer on top of the 64-bit
 location keys.
 
 - **44 routing buckets**, one for each bit at which a contact can differ.
 - **K = 8** contacts per bucket.
-- **44-bit keyspace**; local key is the current quadtree address.
+- **64-bit keyspace**; local key is the current quadtree address.
 - Bucket index is the highest differing bit (`ilog2(local_key ^ peer_key)`).
 - Contacts are inserted/removed when peer location keys change.
 - **FindNode** asks a peer for its closest known contacts to a target key.

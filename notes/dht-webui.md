@@ -2,7 +2,7 @@
 
 Added a **DHT location routing** panel with:
 
-- local 44-bit key as 8-char Base64
+- local 64-bit key as 12-char Base64
 - announcement bursts
 - Locate messages queued
 - Locate messages received / forwarded

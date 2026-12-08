@@ -1109,7 +1109,7 @@ a{color:var(--blue)}
   <section class="panel" id="dhtPanel">
     <h2>DHT location routing</h2>
     <div class="cards" id="dhtCards"></div>
-    <div class="sub muted" style="margin-top:8px">44-bit quadtree key · 8-char Base64 · Locate TTL 4</div>
+    <div class="sub muted" style="margin-top:8px">64-bit quadtree key · 12-char Base64 · Locate TTL 4</div>
   </section>
   <section class="grid2">
     <div class="panel"><h2>Peers</h2><div class="table-scroll"><table id="peers"></table></div></div>

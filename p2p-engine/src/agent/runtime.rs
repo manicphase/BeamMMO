@@ -3119,7 +3119,7 @@ impl Agent {
 
     fn location_key_cells(x: u32, y: u32) -> u64 {
         let mut key = 0u64;
-        for bit in 0..22 {
+        for bit in 0..32 {
             key |= (((x >> bit) & 1) as u64) << (bit * 2);
             key |= (((y >> bit) & 1) as u64) << (bit * 2 + 1);
         }
@@ -3127,16 +3127,16 @@ impl Agent {
     }
 
     fn location_key_from_latlon(lat: f64, lon: f64) -> u64 {
-        let n = (1u32 << 22) - 1;
-        let x = (((lon + 180.0) / 360.0).clamp(0.0, 1.0) * n as f64) as u32;
+        let n = ((1u64 << 32) - 1) as f64;
+        let x = (((lon + 180.0) / 360.0).clamp(0.0, 1.0) * n) as u32;
         // North is the low half (bit 0), south is the high half (bit 1).
-        let y = (((90.0 - lat) / 180.0).clamp(0.0, 1.0) * n as f64) as u32;
+        let y = (((90.0 - lat) / 180.0).clamp(0.0, 1.0) * n) as u32;
         Self::location_key_cells(x, y)
     }
 
     fn location_key_from_local(x: f32, y: f32) -> u64 {
-        let offset = (1i64 << 21) as f64;
-        let max = ((1i64 << 22) - 1) as f64;
+        let offset = (1u64 << 31) as f64;
+        let max = ((1u64 << 32) - 1) as f64;
         let cx = ((x as f64 / 10.0).floor() + offset).clamp(0.0, max) as u32;
         // BeamNG +y is north; invert so north remains quadtree bit 0.
         let cy = ((-y as f64 / 10.0).floor() + offset).clamp(0.0, max) as u32;
@@ -3173,16 +3173,23 @@ impl Agent {
         const ALPHABET: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let bytes = key.to_be_bytes();
-        let six = &bytes[2..];
-        let mut out = String::with_capacity(8);
-        for chunk in six.chunks(3) {
+        let mut out = String::with_capacity(12);
+        for chunk in bytes.chunks(3) {
             let b0 = chunk[0];
             let b1 = *chunk.get(1).unwrap_or(&0);
             let b2 = *chunk.get(2).unwrap_or(&0);
             out.push(ALPHABET[(b0 >> 2) as usize] as char);
             out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-            out.push(ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-            out.push(ALPHABET[(b2 & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(ALPHABET[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
         }
         out
     }

@@ -1,16 +1,16 @@
-//! Minimal Kademlia routing table for BeamMMO's 44-bit location keys.
+//! Minimal Kademlia routing table for BeamMMO's 64-bit location keys.
 //!
-//! Keys are the 44 significantly low bits of the quadtree address. The routing
-//! table has one bucket per bit position at which a peer differs from us (44
-//! buckets), and each bucket retains up to `K` recently useful contacts. This is
-//! a node-discovery DHT only; it does not store arbitrary values.
+//! Keys are quadtree addresses with 32 bits per axis. The routing table has one
+//! bucket per bit position at which a peer differs from us (64 buckets), and
+//! each bucket retains up to `K` recently useful contacts. This is a
+//! node-discovery DHT only; it does not store arbitrary values.
 
 use std::collections::HashMap;
 
 use crate::identity::PeerId;
 
-pub const KEY_BITS: u32 = 44;
-pub const KEY_MASK: u64 = (1u64 << KEY_BITS) - 1;
+pub const KEY_BITS: u32 = 64;
+pub const KEY_MASK: u64 = u64::MAX;
 pub const K: usize = 8;
 pub const ALPHA: usize = 3;
 pub const MAX_LOOKUP_QUERIES: usize = 32;
@@ -18,7 +18,7 @@ pub const MAX_LOOKUP_QUERIES: usize = 32;
 #[derive(Clone, Debug, Default)]
 pub struct RoutingTable {
     local: Option<u64>,
-    /// bucket index 0 .. KEY_BITS-1; index 43 is the farthest half of key space.
+    /// bucket index 0 .. KEY_BITS-1; index 63 is the farthest half of key space.
     buckets: Vec<Vec<PeerId>>,
     keys: HashMap<PeerId, u64>,
     seen: HashMap<PeerId, u64>,
@@ -164,9 +164,9 @@ mod tests {
         let mut t = RoutingTable::new();
         t.set_local(0);
         t.upsert(id(1), 1, 1);
-        t.upsert(id(2), 1 << 43, 1);
+        t.upsert(id(2), 1 << 63, 1);
         assert_eq!(t.closest(1, 2)[0].0, id(1));
-        assert_eq!(t.closest(1 << 43, 2)[0].0, id(2));
+        assert_eq!(t.closest(1 << 63, 2)[0].0, id(2));
     }
 
     #[test]

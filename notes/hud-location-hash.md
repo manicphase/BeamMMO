@@ -1,13 +1,13 @@
 # Session HUD location hash
 
 The session bar's **Ping** block is now **Location** and always displays the
-current 44-bit quadtree location key as Base64 (6-byte big-endian, 8 chars).
+current 64-bit quadtree location key as Base64 (8-byte big-endian, 12 chars including padding).
 
 Flow:
 
 ```text
 local x,y,z + Earth anchor
-  -> 22-bit lon/lat quadtree key
+  -> 32-bit lon/lat quadtree key
   -> 6-byte big-endian Base64
   -> E:onBeamMMOSetLocation:<base64>
   -> BeamMMONative AddEventHandler

@@ -5,7 +5,7 @@ Each agent periodically (5 s) announces a 64-bit location key.
 ## Key construction
 
 - BeamNG.Earth: convert local `x,y,z` through the local anchor to WGS84
-  geodetic, then quadtree-encode 22 bits of longitude and 22 bits of latitude
+  geodetic, then quadtree-encode 32 bits of longitude and 32 bits of latitude
   (44 significant bits).
 - Standard maps: quadtree-encode local `x,y` at 10 m cells, 22 bits per axis.
 - Keys are only compared within the same session/map key.

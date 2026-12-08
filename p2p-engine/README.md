@@ -104,7 +104,7 @@ the BeamMP Launcher or the installed desktop entry.
   active neighbours (deterministic, rotating fan-out). Every peer answers
   `BootstrapRequest`, so one `--seed` address and one `--key` is all a newcomer
   needs.
-* **Location-aware DHT bootstrap.** Each peer derives a 44-bit quadtree key from
+* **Location-aware DHT bootstrap.** Each peer derives a 64-bit quadtree key from
   its map-local position (or Earth lat/lon) and announces it every 5 s. A
   `Locate` message is forwarded only toward peers with keys closer to the
   announcer; terminal peers dial the announcer directly. This adds nearby
