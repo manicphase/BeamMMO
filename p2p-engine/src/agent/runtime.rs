@@ -2049,6 +2049,12 @@ impl Agent {
         self.p2p_port = p2p_port;
         self.fast_udp_port = fast_udp_port;
         self.public_endpoint = public;
+        if let Ok(mut dashboard) = self.dashboard.lock() {
+            dashboard.session = format!("{session:#x}");
+            dashboard.key = self.cfg.key.clone();
+            dashboard.server_key = self.cfg.server_key();
+            dashboard.map = self.cfg.map.clone();
+        }
         self.restart_bt_dht(session);
         self.next_pid = 1;
         self.next_vid = 1;
