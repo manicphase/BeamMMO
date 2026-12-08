@@ -344,6 +344,7 @@ struct Agent {
     /// Remaining port-forwarding reports from the background thread.
     nat_rx: Receiver<NatReport>,
     bt_dht_rx: Option<Receiver<std::net::SocketAddr>>,
+    bt_dht_stats: Option<std::sync::Arc<std::sync::Mutex<crate::mainline::Stats>>>,
     /// Request another public port-mapping attempt.
     nat_cmd_tx: mpsc::Sender<ForwardRequest>,
     nat_pending: bool,
@@ -446,10 +447,11 @@ impl Agent {
 
         let full_key = cfg.server_key();
         let session = session_id(&full_key);
-        let bt_dht_rx = if cfg.bt_dht && !cfg.private_mode {
-            Some(crate::mainline::spawn(session, p2p_port))
+        let (bt_dht_rx, bt_dht_stats) = if cfg.bt_dht && !cfg.private_mode {
+            let h = crate::mainline::spawn(session, p2p_port);
+            (Some(h.rx), Some(h.stats))
         } else {
-            None
+            (None, None)
         };
         let mut node_config = NodeConfig::new(session);
         node_config.upload_radii = cfg.upload_radii();
@@ -866,6 +868,7 @@ impl Agent {
             connection: None,
             nat_rx,
             bt_dht_rx,
+            bt_dht_stats,
             nat_cmd_tx,
             nat_pending,
             nat_reported: false,
@@ -1044,6 +1047,11 @@ impl Agent {
         };
         dashboard.logs = web::recent_logs(&self.logs);
         let dht_stats = self.node.dht_stats();
+        let mainline = self
+            .bt_dht_stats
+            .as_ref()
+            .and_then(|stats| stats.lock().ok().map(|stats| stats.clone()))
+            .unwrap_or_default();
         let dht_key = if dht_stats.location_key == 0 {
             String::new()
         } else {
@@ -1066,6 +1074,22 @@ impl Agent {
             contacts: dht_stats.contacts,
             findnode_sent: dht_stats.findnode_sent,
             findnode_received: dht_stats.findnode_received,
+            mainline_nodes: mainline.nodes,
+            mainline_queries: mainline.queries,
+            mainline_responses: mainline.responses,
+            mainline_tokens: mainline.tokens,
+            mainline_values: mainline.values,
+            mainline_announces: mainline.announces,
+            mainline_cycles: mainline.cycles,
+            mainline_last_cycle_age_ms: if mainline.last_cycle_epoch_ms == 0 {
+                0
+            } else {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                now.saturating_sub(mainline.last_cycle_epoch_ms)
+            },
         };
         let local_position = self.local_game_position();
         dashboard.peers = self

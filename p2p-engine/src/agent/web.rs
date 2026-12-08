@@ -143,6 +143,14 @@ pub struct DhtInfo {
     pub contacts: usize,
     pub findnode_sent: u64,
     pub findnode_received: u64,
+    pub mainline_nodes: usize,
+    pub mainline_queries: u64,
+    pub mainline_responses: u64,
+    pub mainline_tokens: u64,
+    pub mainline_values: u64,
+    pub mainline_announces: u64,
+    pub mainline_cycles: u64,
+    pub mainline_last_cycle_age_ms: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -304,7 +312,7 @@ impl Dashboard {
         ));
         let dht = &self.dht;
         out.push_str(&format!(
-            "\"dht\":{{\"location_key\":\"{}\",\"announcements\":{},\"locate_messages\":{},\"received\":{},\"forwarded\":{},\"bootstraps\":{},\"last_announce_age_ms\":{},\"buckets\":{},\"non_empty_buckets\":{},\"contacts\":{},\"findnode_sent\":{},\"findnode_received\":{}}},",
+            "\"dht\":{{\"location_key\":\"{}\",\"announcements\":{},\"locate_messages\":{},\"received\":{},\"forwarded\":{},\"bootstraps\":{},\"last_announce_age_ms\":{},\"buckets\":{},\"non_empty_buckets\":{},\"contacts\":{},\"findnode_sent\":{},\"findnode_received\":{},\"mainline_nodes\":{},\"mainline_queries\":{},\"mainline_responses\":{},\"mainline_tokens\":{},\"mainline_values\":{},\"mainline_announces\":{},\"mainline_cycles\":{},\"mainline_last_cycle_age_ms\":{}}},",
             escape_json(&dht.location_key),
             dht.announcements,
             dht.locate_messages,
@@ -316,7 +324,15 @@ impl Dashboard {
             dht.non_empty_buckets,
             dht.contacts,
             dht.findnode_sent,
-            dht.findnode_received
+            dht.findnode_received,
+            dht.mainline_nodes,
+            dht.mainline_queries,
+            dht.mainline_responses,
+            dht.mainline_tokens,
+            dht.mainline_values,
+            dht.mainline_announces,
+            dht.mainline_cycles,
+            dht.mainline_last_cycle_age_ms
         ));
         out.push_str("\"relay_hubs\":[");
         for (index, hub) in self.relay_hubs.iter().enumerate() {
@@ -1125,14 +1141,14 @@ a{color:var(--blue)}
         <div class="k" style="margin-top:14px">Internet access</div>
         <div class="row"><button id="openBtn" onclick="openInternet()">Make server public</button><span id="hostState" class="muted"></span></div>
         <small class="muted">Makes your P2P endpoint reachable from the internet and asks your router (UPnP/NAT-PMP) to forward the port.</small>
+        <div class="row"><label><input id="btDht" type="checkbox" onchange="applyBtDht()"> Mainline BitTorrent DHT bootstrap</label><span id="btDhtMsg" class="sub"></span></div>
+        <small class="muted">Opt-in WAN discovery through public BEP 5 routers. Enabling restarts the agent.</small>
         <div id="bootMsg" class="sub"></div>
       </div>
     </div>
   </section>
   <section class="panel" id="dhtPanel">
     <h2>DHT location routing</h2>
-    <div class="row"><label><input id="btDht" type="checkbox" onchange="applyBtDht()"> Mainline BitTorrent DHT bootstrap</label><span id="btDhtMsg" class="sub"></span></div>
-    <small class="muted">Opt-in WAN discovery through public BEP 5 routers. Enabling restarts the agent.</small>
     <div class="cards" id="dhtCards"></div>
     <div class="sub muted" style="margin-top:8px">64-bit quadtree key · 12-char Base64 · Locate TTL 4</div>
   </section>
@@ -1551,6 +1567,9 @@ function render(d) {
     card('Kademlia buckets', `${esc(dht.non_empty_buckets || 0)} / ${esc(dht.buckets || 0)}`, 'non-empty / total'),
     card('Routing contacts', esc(dht.contacts || 0), 'stored peers'),
     card('FindNode', `${esc(dht.findnode_sent || 0)} / ${esc(dht.findnode_received || 0)}`, 'sent / received'),
+    card('Mainline nodes', esc(dht.mainline_nodes || 0), `${esc(dht.mainline_queries || 0)} queries / ${esc(dht.mainline_responses || 0)} replies`),
+    card('Mainline values', esc(dht.mainline_values || 0), `${esc(dht.mainline_tokens || 0)} tokens`),
+    card('Mainline announces', esc(dht.mainline_announces || 0), `${esc(dht.mainline_cycles || 0)} cycles`),
     card('Last announce', `${esc(dht.last_announce_age_ms || 0)} ms ago`),
   ].join('');
 
