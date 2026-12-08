@@ -3044,7 +3044,11 @@ impl Agent {
             // The local game can receive remote snapshots while the level and
             // local player are still initialising. Sending Os then creates a
             // car BeamNG later discards, while leaving `injected` stale.
-            if !self.local_player_spawned && self.local_anchor.is_none() {
+            // A restarted agent can miss the game's local Os event while still
+            // receiving Zp positions. Once a local position exists, the level is
+            // ready enough to inject remote cars. Earth additionally has its
+            // anchor as a readiness signal.
+            if !self.local_player_spawned && self.local_positions.is_empty() {
                 if let Some(vehicle) = self
                     .remotes
                     .get_mut(&owner)
