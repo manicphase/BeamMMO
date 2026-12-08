@@ -33,6 +33,8 @@ use crate::transport::{TcpTransport, UdpTransport};
 const LOCAL_PID: u8 = 0;
 /// Do not inject a new remote car within this distance of the local player.
 const SPAWN_EXCLUSION_M: f32 = 5.0;
+/// A position jump this large is treated as a teleport/resync event.
+const REMOTE_TELEPORT_M: f32 = 300.0;
 static MAGIC_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn run(cfg: AgentConfig) -> Result<(), String> {
@@ -2942,7 +2944,23 @@ impl Agent {
         if !self.remote_world_enabled {
             return;
         }
+        let mut teleported = false;
         for entry in entries {
+            let old_position = self
+                .remotes
+                .get(&owner)
+                .and_then(|player| player.vehicles.get(&entry.entity))
+                .and_then(|vehicle| vehicle.position.as_deref())
+                .and_then(beam::extract_pos);
+            let new_position = beam::extract_pos(&entry.json);
+            let jumped = match (old_position, new_position) {
+                (Some(old), Some(new)) => {
+                    let old = crate::math::Vec3::new(old[0], old[1], old[2]);
+                    let new = crate::math::Vec3::new(new[0], new[1], new[2]);
+                    old.distance(new) >= REMOTE_TELEPORT_M
+                }
+                _ => false,
+            };
             {
                 let player = self.ensure_remote(owner);
                 let vehicle = player
@@ -2962,6 +2980,7 @@ impl Agent {
                     vehicle.position = Some(entry.json);
                 }
             }
+            teleported |= jumped;
             self.inject_remote_position(owner, entry.entity);
         }
         let missing_car = self
@@ -2975,18 +2994,24 @@ impl Agent {
                         .any(|vehicle| vehicle.car.is_none())
             })
             .unwrap_or(false);
-        if missing_car
-            && self
+        let reason = if teleported {
+            Some("remote teleport")
+        } else if missing_car {
+            Some("missing remote spawn")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            if self
                 .last_snapshot_request
                 .get(&owner)
                 .map(|last| self.now.saturating_sub(*last) >= 2_000)
                 .unwrap_or(true)
-        {
-            self.last_snapshot_request.insert(owner, self.now);
-            self.node.send_app(owner, AppMsg::RequestSnapshot.encode());
-            self.log(format!(
-                "missing remote spawn for {owner}; requested snapshot"
-            ));
+            {
+                self.last_snapshot_request.insert(owner, self.now);
+                self.node.send_app(owner, AppMsg::RequestSnapshot.encode());
+                self.log(format!("{reason} for {owner}; requested snapshot"));
+            }
         }
     }
 
