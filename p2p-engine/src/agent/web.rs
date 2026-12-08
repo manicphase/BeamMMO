@@ -155,6 +155,7 @@ pub struct DhtInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct Dashboard {
+    pub version: String,
     pub name: String,
     pub mode: String,
     pub peer_id: String,
@@ -234,6 +235,7 @@ impl Dashboard {
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(6_144);
         out.push('{');
+        out.push_str(&format!("\"version\":\"{}\",", escape_json(&self.version)));
         out.push_str(&format!("\"name\":\"{}\",", escape_json(&self.name)));
         out.push_str(&format!("\"mode\":\"{}\",", escape_json(&self.mode)));
         out.push_str(&format!("\"peer_id\":\"{}\",", escape_json(&self.peer_id)));
@@ -1503,6 +1505,7 @@ function render(d) {
   const lagClass = lagValue === 'OK' ? 'ok' : (['idle','SYNCING','WAITING','SOLO'].includes(lagValue) ? 'no' : 'bad');
   $('cards').innerHTML = [
     card('Lag', `<span class="${lagClass}">${esc(lagValue)}</span>`, lagDetail),
+    card('Version', esc(d.version || '?'), 'agent build'),
     card('Peers', st.peers_known, `${st.active} active · ${st.candidates} candidates`),
     card('Realtime', st.realtime, `low ${st.lowfreq} · gossip ${st.gossip}`),
     card('Relayed', st.relayed, 'via seed'),

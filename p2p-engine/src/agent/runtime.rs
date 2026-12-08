@@ -922,6 +922,7 @@ impl Agent {
             Ok(dashboard) => dashboard,
             Err(_) => return,
         };
+        dashboard.version = env!("CARGO_PKG_VERSION").to_string();
         dashboard.uptime_ms = self.now;
         dashboard.stats = self.node.stats();
         dashboard.upload_radii = self.node.upload_radii();
