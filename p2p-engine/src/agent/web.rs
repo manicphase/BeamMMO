@@ -1509,7 +1509,7 @@ function render(d) {
     card('Peers', st.peers_known, `${st.active} active · ${st.candidates} candidates`),
     card('Realtime', st.realtime, `low ${st.lowfreq} · gossip ${st.gossip}`),
     card('Relayed', st.relayed, 'via seed'),
-    card('UDP fast paths', st.fast_paths, `<span class="blue">${st.fast_messages_sent}</span> datagrams`),
+    card('UDP fast paths', st.fast_paths, `${st.fast_messages_sent} datagrams sent`),
     card('FPS', d.fps ? Number(d.fps).toFixed(1) : '—', d.fps ? (Number(d.fps_age_s)>0 ? `last log ${d.fps_age_s}s ago` : 'live') : 'not detected'),
     card('AI traffic', Number(d.traffic_cars || 0), d.traffic_record_path ? 'recording' : 'not recording'),
     card('Upload target', fmtBytes(d.upload_bps)+'/s', 'one third per radius'),
