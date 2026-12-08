@@ -117,6 +117,7 @@ pub struct SavedConfig {
     pub render_target_ups: u32,
     pub render_target_fps: u32,
     pub simplify_remote_vehicles: bool,
+    pub bt_dht: bool,
 }
 
 impl Default for SavedConfig {
@@ -137,6 +138,7 @@ impl Default for SavedConfig {
             render_target_ups: cfg.render_target_ups,
             render_target_fps: cfg.render_target_fps,
             simplify_remote_vehicles: cfg.simplify_remote_vehicles,
+            bt_dht: cfg.bt_dht,
         }
     }
 }
@@ -227,6 +229,7 @@ impl SavedConfig {
         cfg.render_target_ups = self.render_target_ups.max(1);
         cfg.render_target_fps = self.render_target_fps.max(1);
         cfg.simplify_remote_vehicles = self.simplify_remote_vehicles;
+        cfg.bt_dht = self.bt_dht;
     }
 
     pub fn from_cfg(cfg: &AgentConfig) -> Self {
@@ -245,6 +248,7 @@ impl SavedConfig {
             render_target_ups: cfg.render_target_ups,
             render_target_fps: cfg.render_target_fps,
             simplify_remote_vehicles: cfg.simplify_remote_vehicles,
+            bt_dht: cfg.bt_dht,
         }
     }
 }

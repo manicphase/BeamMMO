@@ -935,6 +935,7 @@ impl Agent {
         dashboard.max_render_cars = self.max_render_cars;
         dashboard.rendered_cars = self.rendered_cars() as u32;
         dashboard.auto_render = self.cfg.auto_render;
+        dashboard.bt_dht = self.cfg.bt_dht;
         dashboard.render_target_ups = self.cfg.render_target_ups;
         dashboard.render_target_fps = self.cfg.render_target_fps;
         dashboard.simplify_remote_vehicles = self.cfg.simplify_remote_vehicles;
@@ -1425,6 +1426,17 @@ impl Agent {
                 }
                 web::DashboardAction::LaunchBeamMp => {
                     self.launch_beammp();
+                }
+                web::DashboardAction::SetBtDht(enabled) => {
+                    self.cfg.bt_dht = enabled;
+                    if let Err(error) = self.cfg.save() {
+                        self.log(format!("could not save config: {error}"));
+                    }
+                    self.log(format!(
+                        "Mainline DHT {}; restarting",
+                        if enabled { "enabled" } else { "disabled" }
+                    ));
+                    self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
                 }
                 web::DashboardAction::SetMaxRenderCars(max_cars) => {
                     self.cfg.auto_render = false;

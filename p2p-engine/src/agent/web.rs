@@ -40,6 +40,7 @@ pub enum DashboardAction {
     },
     LaunchBeamMp,
     SetMaxRenderCars(u32),
+    SetBtDht(bool),
     SetRenderAuto {
         enabled: bool,
         target_ups: u32,
@@ -165,6 +166,7 @@ pub struct Dashboard {
     pub max_render_cars: u32,
     pub rendered_cars: u32,
     pub auto_render: bool,
+    pub bt_dht: bool,
     pub render_target_ups: u32,
     pub render_target_fps: u32,
     pub simplify_remote_vehicles: bool,
@@ -256,8 +258,8 @@ impl Dashboard {
             escape_json(&self.beammp_state)
         ));
         out.push_str(&format!(
-            "\"max_render_cars\":{},\"rendered_cars\":{},\"auto_render\":{},\"render_target_ups\":{},\"render_target_fps\":{},\"traffic_cars\":{},\"traffic_record_path\":\"{}\",\"simplify_remote_vehicles\":{},",
-            self.max_render_cars, self.rendered_cars, self.auto_render, self.render_target_ups,
+            "\"max_render_cars\":{},\"rendered_cars\":{},\"auto_render\":{},\"bt_dht\":{},\"render_target_ups\":{},\"render_target_fps\":{},\"traffic_cars\":{},\"traffic_record_path\":\"{}\",\"simplify_remote_vehicles\":{},",
+            self.max_render_cars, self.rendered_cars, self.auto_render, self.bt_dht, self.render_target_ups,
             self.render_target_fps, self.traffic_cars,
             escape_json(&self.traffic_record_path), self.simplify_remote_vehicles
         ));
@@ -825,6 +827,27 @@ fn handle_client(
                 head_only,
             )
         }
+        ("POST", "/api/dht") => {
+            let Some(enabled) = json_u64(&body, "enabled").map(|value| value != 0) else {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"expected enabled 0/1"}"#,
+                    head_only,
+                );
+            };
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::SetBtDht(enabled));
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
         ("POST", "/api/render") => {
             let Some(max_cars) = json_u64(&body, "max_cars")
                 .and_then(|value| u32::try_from(value).ok())
@@ -1108,6 +1131,8 @@ a{color:var(--blue)}
   </section>
   <section class="panel" id="dhtPanel">
     <h2>DHT location routing</h2>
+    <div class="row"><label><input id="btDht" type="checkbox" onchange="applyBtDht()"> Mainline BitTorrent DHT bootstrap</label><span id="btDhtMsg" class="sub"></span></div>
+    <small class="muted">Opt-in WAN discovery through public BEP 5 routers. Enabling restarts the agent.</small>
     <div class="cards" id="dhtCards"></div>
     <div class="sub muted" style="margin-top:8px">64-bit quadtree key · 12-char Base64 · Locate TTL 4</div>
   </section>
@@ -1279,6 +1304,20 @@ async function applyRenderAuto() {
     setTimeout(refresh, 400);
   } catch (error) {
     $('autoRenderMsg').textContent = 'Could not apply: ' + error.message;
+  }
+}
+
+async function applyBtDht() {
+  const enabled = $('btDht').checked ? 1 : 0;
+  const msg = $('btDhtMsg');
+  msg.textContent = enabled ? 'Enabling Mainline DHT and restarting…' : 'Disabling Mainline DHT and restarting…';
+  try {
+    const response = await fetch('/api/dht', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled})});
+    if (!response.ok) throw new Error(await response.text());
+    msg.textContent = 'Saved; agent restarting.';
+  } catch (error) {
+    msg.textContent = 'Could not update DHT: ' + error.message;
+    $('btDht').checked = !enabled;
   }
 }
 
@@ -1502,6 +1541,7 @@ function render(d) {
     : '<div class="no">No local vehicles yet</div>';
 
   const dht = d.dht || {};
+  $('btDht').checked = !!d.bt_dht;
   $('dhtCards').innerHTML = [
     card('Location key', `<code>${esc(dht.location_key || '?')}</code>`, 'base64'),
     card('Announcements', esc(dht.announcements || 0), 'Locate bursts'),
