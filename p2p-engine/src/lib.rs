@@ -54,6 +54,7 @@ pub mod dht;
 pub mod hub;
 pub mod identity;
 pub mod interest;
+pub mod mainline;
 pub mod math;
 pub mod node;
 pub mod protocol;

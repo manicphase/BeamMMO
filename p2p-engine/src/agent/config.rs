@@ -68,6 +68,8 @@ pub struct AgentConfig {
     pub max_radius: f32,
     /// Act as the bootstrap seed for the swarm.
     pub host: bool,
+    /// Discover peers through the public Mainline BitTorrent DHT.
+    pub bt_dht: bool,
     /// Run only the swarm node: no local BeamMP/game listener. Useful for a
     /// public relay seed on a VPS.
     pub seed_only: bool,
@@ -311,6 +313,7 @@ impl Default for AgentConfig {
             shrink_ratio: 1.00,
             max_radius: 50_000.0,
             host: false,
+            bt_dht: false,
             seed_only: false,
             private_mode: false,
             hub_token: None,
@@ -538,6 +541,8 @@ impl AgentConfig {
                     cfg.download_gossip = gs;
                 }
                 "--host" => cfg.host = true,
+                "--bt-dht" => cfg.bt_dht = true,
+                "--no-bt-dht" => cfg.bt_dht = false,
                 "--seed-only" | "--no-game" => {
                     cfg.seed_only = true;
                     cfg.host = true;
@@ -611,6 +616,8 @@ OPTIONS:
   --no-nat-pmp                Disable NAT-PMP port mapping.
   --no-stun                   Disable STUN external-address lookup.
   --host                      Act as the swarm bootstrap seed.
+  --bt-dht                    Discover peers through the public Mainline DHT.
+  --no-bt-dht                 Disable Mainline DHT discovery.
   --seed-only, --no-game      Run only the swarm node (public relay seed).
   --verbose, -v               Log discovered peers and connection changes.
   --peer-cache <FILE>         Remember peers in FILE for seedless bootstrapping.

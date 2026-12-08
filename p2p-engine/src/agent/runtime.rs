@@ -343,6 +343,7 @@ struct Agent {
     connection: Option<u64>,
     /// Remaining port-forwarding reports from the background thread.
     nat_rx: Receiver<NatReport>,
+    bt_dht_rx: Option<Receiver<std::net::SocketAddr>>,
     /// Request another public port-mapping attempt.
     nat_cmd_tx: mpsc::Sender<ForwardRequest>,
     nat_pending: bool,
@@ -445,6 +446,11 @@ impl Agent {
 
         let full_key = cfg.server_key();
         let session = session_id(&full_key);
+        let bt_dht_rx = if cfg.bt_dht && !cfg.private_mode {
+            Some(crate::mainline::spawn(session, p2p_port))
+        } else {
+            None
+        };
         let mut node_config = NodeConfig::new(session);
         node_config.upload_radii = cfg.upload_radii();
         node_config.download_radii = cfg.download_radii();
@@ -859,6 +865,7 @@ impl Agent {
             ready: false,
             connection: None,
             nat_rx,
+            bt_dht_rx,
             nat_cmd_tx,
             nat_pending,
             nat_reported: false,
@@ -1162,6 +1169,12 @@ impl Agent {
                 self.apply_nat_report(report);
             }
             self.handle_dashboard_actions();
+            if let Some(rx) = &self.bt_dht_rx {
+                while let Ok(addr) = rx.try_recv() {
+                    self.log(format!("Mainline DHT peer {addr}"));
+                    self.node.add_bootstrap_seed(addr.to_string().into_bytes());
+                }
+            }
             self.poll_beammp();
             if self.cfg.ai_traffic
                 && !self.cfg.seed_only
