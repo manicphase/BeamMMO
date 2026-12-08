@@ -336,6 +336,7 @@ struct Agent {
     next_position_seq: u64,
     remotes: HashMap<PeerId, RemotePlayer>,
     pending_positions: HashMap<(PeerId, EntityId), String>,
+    last_snapshot_request: HashMap<PeerId, u64>,
     next_pid: u8,
     next_vid: u16,
     ready: bool,
@@ -862,6 +863,7 @@ impl Agent {
             next_position_seq: 0,
             remotes: HashMap::new(),
             pending_positions: HashMap::new(),
+            last_snapshot_request: HashMap::new(),
             next_pid: 1,
             next_vid: 0,
             ready: false,
@@ -2961,6 +2963,30 @@ impl Agent {
                 }
             }
             self.inject_remote_position(owner, entry.entity);
+        }
+        let missing_car = self
+            .remotes
+            .get(&owner)
+            .map(|player| {
+                player.visible
+                    && player
+                        .vehicles
+                        .values()
+                        .any(|vehicle| vehicle.car.is_none())
+            })
+            .unwrap_or(false);
+        if missing_car
+            && self
+                .last_snapshot_request
+                .get(&owner)
+                .map(|last| self.now.saturating_sub(*last) >= 2_000)
+                .unwrap_or(true)
+        {
+            self.last_snapshot_request.insert(owner, self.now);
+            self.node.send_app(owner, AppMsg::RequestSnapshot.encode());
+            self.log(format!(
+                "missing remote spawn for {owner}; requested snapshot"
+            ));
         }
     }
 
