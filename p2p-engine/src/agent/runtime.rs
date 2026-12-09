@@ -346,9 +346,8 @@ struct Agent {
     connection: Option<u64>,
     /// Remaining port-forwarding reports from the background thread.
     nat_rx: Receiver<NatReport>,
-    bt_dht_rx: Option<Receiver<std::net::SocketAddr>>,
-    bt_dht_stats: Option<std::sync::Arc<std::sync::Mutex<crate::mainline::Stats>>>,
-    bt_dht_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Mainline DHT discovery thread; dropping it stops the thread.
+    bt_dht: Option<crate::mainline::Handle>,
     /// Request another public port-mapping attempt.
     nat_cmd_tx: mpsc::Sender<ForwardRequest>,
     nat_pending: bool,
@@ -376,6 +375,9 @@ struct Agent {
     next_position_keyframe: u64,
     next_anchor_broadcast: u64,
     next_location_announce: u64,
+    /// Quarter-cell we last sent Locate for; re-announce when it changes.
+    locate_quadrant: Option<(u32, u64)>,
+    next_locate_refresh: u64,
     last_game_packet_ms: u64,
     game_packets: u32,
     game_packet_window_ms: u64,
@@ -451,11 +453,13 @@ impl Agent {
 
         let full_key = cfg.server_key();
         let session = session_id(&full_key);
-        let (bt_dht_rx, bt_dht_stats, bt_dht_stop) = if cfg.bt_dht && !cfg.private_mode {
-            let h = crate::mainline::spawn(session, p2p_port);
-            (Some(h.rx), Some(h.stats), Some(h.stop))
+        let bt_dht = if cfg.bt_dht && !cfg.private_mode {
+            Some(crate::mainline::spawn(
+                session,
+                Self::endpoint_port(&public_endpoint).unwrap_or(p2p_port),
+            ))
         } else {
-            (None, None, None)
+            None
         };
         let mut node_config = NodeConfig::new(session);
         node_config.upload_radii = cfg.upload_radii();
@@ -872,9 +876,7 @@ impl Agent {
             ready: false,
             connection: None,
             nat_rx,
-            bt_dht_rx,
-            bt_dht_stats,
-            bt_dht_stop,
+            bt_dht,
             nat_cmd_tx,
             nat_pending,
             nat_reported: false,
@@ -900,6 +902,8 @@ impl Agent {
             next_position_keyframe: 0,
             next_anchor_broadcast: 0,
             next_location_announce: 0,
+            locate_quadrant: None,
+            next_locate_refresh: 0,
             last_game_packet_ms: 0,
             game_packets: 0,
             game_packet_window_ms: 0,
@@ -1055,9 +1059,9 @@ impl Agent {
         dashboard.logs = web::recent_logs(&self.logs);
         let dht_stats = self.node.dht_stats();
         let mainline = self
-            .bt_dht_stats
+            .bt_dht
             .as_ref()
-            .and_then(|stats| stats.lock().ok().map(|stats| stats.clone()))
+            .and_then(|h| h.stats.lock().ok().map(|stats| stats.clone()))
             .unwrap_or_default();
         let dht_key = if dht_stats.location_key == 0 {
             String::new()
@@ -1071,6 +1075,7 @@ impl Agent {
             received: dht_stats.received,
             forwarded: dht_stats.forwarded,
             bootstraps: dht_stats.bootstraps,
+            duplicates: dht_stats.duplicates,
             last_announce_age_ms: if dht_stats.last_announce_ms == 0 {
                 0
             } else {
@@ -1088,6 +1093,12 @@ impl Agent {
             mainline_values: mainline.values,
             mainline_announces: mainline.announces,
             mainline_cycles: mainline.cycles,
+            mainline_nodes6: mainline.nodes6,
+            mainline_timeouts: mainline.timeouts,
+            mainline_incoming: mainline.incoming,
+            mainline_stored: mainline.stored,
+            mainline_external_ip: mainline.external_ip.clone(),
+            mainline_announce_port: mainline.announce_port,
             mainline_last_cycle_age_ms: if mainline.last_cycle_epoch_ms == 0 {
                 0
             } else {
@@ -1201,11 +1212,14 @@ impl Agent {
                 self.apply_nat_report(report);
             }
             self.handle_dashboard_actions();
-            if let Some(rx) = &self.bt_dht_rx {
-                while let Ok(addr) = rx.try_recv() {
-                    self.log(format!("Mainline DHT peer {addr}"));
-                    self.node.add_bootstrap_seed(addr.to_string().into_bytes());
-                }
+            let found: Vec<std::net::SocketAddr> = self
+                .bt_dht
+                .as_ref()
+                .map(|h| h.rx.try_iter().collect())
+                .unwrap_or_default();
+            for addr in found {
+                self.log(format!("Mainline DHT peer {addr}"));
+                self.node.add_bootstrap_seed(addr.to_string().into_bytes());
             }
             self.poll_beammp();
             if self.cfg.ai_traffic
@@ -1243,10 +1257,35 @@ impl Agent {
                 self.refresh_all_peer_node_positions();
                 if let Some(key) = self.local_location_key() {
                     self.node.set_location_key(key);
-                    let sent = self.node.announce_location(key);
                     let b64 = Self::location_key_base64(key);
-                    if sent > 0 {
-                        self.log(format!("DHT announce {b64} -> {sent} closest peer(s)"));
+                    // Locate is a flood-limited routing hint: send it only
+                    // when we enter another quarter-cell (the neighbour set
+                    // changes), plus a slow refresh for late joiners.
+                    // Search scale: smallest area holding >= 8 known players.
+                    let known = self.node.known_location_keys();
+                    let level = crate::dht::neighbour_level(
+                        key,
+                        &known,
+                        crate::dht::NEIGHBOUR_TARGET,
+                    );
+                    let quadrant = (level, crate::dht::cell_quadrant(key, level));
+                    if self.locate_quadrant != Some(quadrant) || self.now >= self.next_locate_refresh {
+                        let neighbours = crate::dht::corner_neighbour_keys(key, level);
+                        let sent = self.node.announce_location(key, &neighbours);
+                        if sent > 0 {
+                            self.locate_quadrant = Some(quadrant);
+                            self.next_locate_refresh = self.now + 30_000;
+                            let (cx, cy) =
+                                crate::dht::base_cell_m(key, self.local_anchor.is_some());
+                            let scale = (1u64 << level) as f64;
+                            self.log(format!(
+                                "DHT announce {b64} level={level} (cell {:.0}x{:.0} m, {} known player(s)) -> {sent} Locate(s), {} neighbour cell(s)",
+                                cx * scale,
+                                cy * scale,
+                                known.len(),
+                                neighbours.len()
+                            ));
+                        }
                     }
                     send_game_text(&self.shared, &format!("E:onBeamMMOSetLocation:{b64}"));
                 }
@@ -1716,6 +1755,9 @@ impl Agent {
         if let Some(tcp) = report.external_tcp() {
             self.node.set_advertised_endpoint(tcp.clone());
             self.public_endpoint = tcp;
+            if let Some(h) = &self.bt_dht {
+                h.set_announce_port(self.mainline_port());
+            }
         }
         if let Some(udp) = report.external_udp() {
             self.node.set_fast_public_endpoint(udp);
@@ -1956,17 +1998,23 @@ impl Agent {
     }
 
     fn restart_bt_dht(&mut self, session: u64) {
-        if let Some(stop) = self.bt_dht_stop.take() {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.bt_dht_rx = None;
-        self.bt_dht_stats = None;
+        // Dropping the old handle stops its thread.
+        self.bt_dht = None;
         if self.cfg.bt_dht && !self.cfg.private_mode {
-            let h = crate::mainline::spawn(session, self.p2p_port);
-            self.bt_dht_rx = Some(h.rx);
-            self.bt_dht_stats = Some(h.stats);
-            self.bt_dht_stop = Some(h.stop);
+            self.bt_dht = Some(crate::mainline::spawn(session, self.mainline_port()));
         }
+    }
+
+    fn endpoint_port(endpoint: &str) -> Option<u16> {
+        endpoint
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse().ok())
+            .filter(|port| *port != 0)
+    }
+
+    /// TCP port other players should dial: the public mapping when known.
+    fn mainline_port(&self) -> u16 {
+        Self::endpoint_port(&self.public_endpoint).unwrap_or(self.p2p_port)
     }
 
     fn swap_swarm(&mut self) -> Result<(), String> {
@@ -2046,6 +2094,8 @@ impl Agent {
             }
         }
         self.node = node;
+        self.locate_quadrant = None;
+        self.next_locate_refresh = 0;
         self.p2p_port = p2p_port;
         self.fast_udp_port = fast_udp_port;
         self.public_endpoint = public;

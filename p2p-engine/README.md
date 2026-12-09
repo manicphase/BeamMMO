@@ -464,7 +464,7 @@ with `POST /api/admin/revoke {"name":"alice"}`.
 | `--web-bind <ADDR>` | `127.0.0.1` | Dashboard bind address. |
 | `--no-web` | off | Disable the dashboard. |
 | `--host` | off | Act as bootstrap seed and relay for others (and play locally). |
-| `--bt-dht` | off | Opt-in Mainline BitTorrent DHT endpoint discovery. |
+| `--bt-dht` | off | Opt-in Mainline BitTorrent DHT (BEP 5/32) discovery: announces the public P2P TCP port under the session infohash and acts as a full DHT node. |
 | `--no-bt-dht` | off | Disable Mainline DHT discovery. |
 | `--seed-only`, `--no-game` | off | Headless public seed/relay; binds no game port. Implies `--host`. |
 | `--private`, `--hide-ip` | off | Relay every peer frame via the seed, advertise no endpoint (requires `--seed`). |

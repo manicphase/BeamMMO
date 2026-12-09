@@ -1133,3 +1133,53 @@ fn runtime_bootstrap_seed_and_hosting_toggle() {
         "B should discover the seed added at runtime"
     );
 }
+
+#[test]
+fn locate_is_forwarded_past_the_first_hop_and_deduplicated() {
+    let net = InMemoryNetwork::new();
+    let session = session_id("map-locate");
+    // A and B are far apart (outside each other's gossip radius); the seed
+    // is the only peer both know, so it must forward A's Locate to B.
+    let seed = spawn(
+        &net, 160, session, b"seed", Vec3::ZERO, vec![], true, NodeConfig::new(session),
+    );
+    let a = spawn(
+        &net, 161, session, b"A", Vec3::new(20_000.0, 0.0, 0.0),
+        vec![b"seed".to_vec()], false, NodeConfig::new(session),
+    );
+    let b = spawn(
+        &net, 162, session, b"B", Vec3::new(-20_000.0, 0.0, 0.0),
+        vec![b"seed".to_vec()], false, NodeConfig::new(session),
+    );
+    let mut nodes = vec![seed, a, b];
+    run(&mut nodes, 0, 3000, 50);
+
+    let (ks, ka, kb) = (1u64 << 63, 0x10u64, 0x11u64);
+    nodes[0].set_location_key(ks);
+    nodes[0].set_peer_location_key(pid(161), Some(ka));
+    nodes[0].set_peer_location_key(pid(162), Some(kb));
+    nodes[1].set_location_key(ka);
+    nodes[1].set_peer_location_key(pid(160), Some(ks));
+    nodes[2].set_location_key(kb);
+    nodes[2].set_peer_location_key(pid(160), Some(ks));
+
+    assert_eq!(nodes[1].announce_location(ka, &[]), 1);
+    let events = run(&mut nodes, 3050, 4000, 50);
+    let at_b: Vec<&NodeEvent> = events
+        .iter()
+        .filter(|(id, e)| *id == pid(162) && matches!(e, NodeEvent::DhtReceived { .. }))
+        .map(|(_, e)| e)
+        .collect();
+    assert!(
+        matches!(at_b.as_slice(), [NodeEvent::DhtReceived { peer, key, ttl: 3, terminal: true, .. }]
+            if *peer == pid(160) && *key == ka),
+        "B should receive A's Locate forwarded by the seed: {at_b:?}"
+    );
+    assert_eq!(nodes[0].dht_stats().forwarded, 1);
+
+    // The same announcement again within the window is dropped at the seed.
+    nodes[1].announce_location(ka, &[]);
+    run(&mut nodes, 4050, 5000, 50);
+    assert_eq!(nodes[0].dht_stats().duplicates, 1);
+    assert_eq!(nodes[0].dht_stats().forwarded, 1);
+}

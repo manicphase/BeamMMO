@@ -38,7 +38,11 @@ const FAST_BURST_PER_TICK: usize = 8;
 /// Location announcements fan out to the closest known peers and are forwarded
 /// only towards keys closer to the target.
 const LOCATE_FANOUT: usize = 3;
+/// Neighbour-cell announcements and every forwarded hop go to one peer only.
+const LOCATE_FORWARD_FANOUT: usize = 1;
 const LOCATE_TTL: u8 = 4;
+/// A `(origin, key)` Locate seen within this window is dropped as a duplicate.
+const LOCATE_SEEN_MS: u64 = 20_000;
 
 /// Configuration for a [`Node`].
 #[derive(Clone, Debug)]
@@ -175,6 +179,7 @@ pub struct DhtStats {
     pub received: u64,
     pub forwarded: u64,
     pub bootstraps: u64,
+    pub duplicates: u64,
     pub last_announce_ms: u64,
     pub buckets: usize,
     pub non_empty_buckets: usize,
@@ -431,6 +436,9 @@ pub struct Node {
     locate_received: u64,
     locate_forwarded: u64,
     locate_bootstraps: u64,
+    locate_duplicates: u64,
+    /// `(origin, key)` -> expiry of recently handled Locate messages.
+    locate_seen: HashMap<(PeerId, u64), u64>,
     findnode_sent: u64,
     findnode_received: u64,
     last_locate_announce: u64,
@@ -502,6 +510,8 @@ impl Node {
             locate_received: 0,
             locate_forwarded: 0,
             locate_bootstraps: 0,
+            locate_duplicates: 0,
+            locate_seen: HashMap::new(),
             findnode_sent: 0,
             findnode_received: 0,
             last_locate_announce: 0,
@@ -714,11 +724,26 @@ impl Node {
         }
     }
 
-    /// Announce our location key toward peers closest to it. No wire descriptor
-    /// is changed; this is a routing hint used to bootstrap nearby peers.
-    pub fn announce_location(&mut self, key: u64) -> usize {
-        self.location_key = key;
-        let now = self.now;
+    /// One location key per player we know about (connected peers and
+    /// candidates), for sizing the neighbour search.
+    pub fn known_location_keys(&self) -> Vec<u64> {
+        let mut keys: HashMap<PeerId, u64> = self
+            .known_keys
+            .iter()
+            .filter(|(id, _)| self.peers.contains_key(id) || self.candidates.contains_key(id))
+            .map(|(id, key)| (*id, *key))
+            .collect();
+        for peer in self.peers.values() {
+            if let Some(key) = peer.location_key {
+                keys.insert(peer.descriptor.id, key & dht::KEY_MASK);
+            }
+        }
+        keys.remove(&self.local_id());
+        keys.into_values().collect()
+    }
+
+    /// Peers closest to `target` by location key, with their endpoints.
+    fn locate_targets(&self, target: u64, count: usize) -> Vec<(u64, PeerId, Endpoint)> {
         let mut targets: Vec<(u64, PeerId, Endpoint)> = self
             .peers
             .values()
@@ -728,34 +753,59 @@ impl Node {
                 if endpoint.is_empty() {
                     return None;
                 }
-                Some((peer_key ^ key, peer.descriptor.id, endpoint))
+                Some((peer_key ^ target, peer.descriptor.id, endpoint))
             })
             .collect();
         targets.sort_by_key(|(distance, _, _)| *distance);
-        targets.truncate(LOCATE_FANOUT);
-        if targets.is_empty() {
+        targets.truncate(count);
+        targets
+    }
+
+    /// Announce our location key toward the peers closest to it, and toward
+    /// `neighbours` (keys of adjacent quadtree cells, see
+    /// [`dht::corner_neighbour_keys`]) so peers just across a cell boundary
+    /// are found too. Returns the number of Locate messages sent. No wire
+    /// descriptor is changed; this is a routing hint used to bootstrap nearby
+    /// peers.
+    pub fn announce_location(&mut self, key: u64, neighbours: &[u64]) -> usize {
+        self.location_key = key;
+        let now = self.now;
+        let mut sends: Vec<(u64, PeerId, Endpoint)> = self
+            .locate_targets(key, LOCATE_FANOUT)
+            .into_iter()
+            .map(|(_, id, endpoint)| (key, id, endpoint))
+            .collect();
+        for &target in neighbours {
+            if target == key {
+                continue;
+            }
+            for (_, id, endpoint) in self.locate_targets(target, LOCATE_FORWARD_FANOUT) {
+                sends.push((target, id, endpoint));
+            }
+        }
+        if sends.is_empty() {
             return 0;
         }
         let origin = self.local_descriptor(now);
-        let target_count = targets.len();
         self.locate_announcements += 1;
         self.last_locate_announce = now;
         self.start_dht_lookup(key, now);
-        for (_, id, endpoint) in targets {
+        let count = sends.len();
+        for (target, id, endpoint) in sends {
             self.locate_messages += 1;
             self.queue_control_band(
                 Some(id),
                 endpoint,
                 Body::Locate {
                     origin: origin.clone(),
-                    key,
+                    key: target,
                     ttl: LOCATE_TTL,
                 },
                 Some(Tier::Gossip),
                 now,
             );
         }
-        target_count
+        count
     }
 
     pub fn dht_stats(&self) -> DhtStats {
@@ -766,6 +816,7 @@ impl Node {
             received: self.locate_received,
             forwarded: self.locate_forwarded,
             bootstraps: self.locate_bootstraps,
+            duplicates: self.locate_duplicates,
             last_announce_ms: self.last_locate_announce,
             buckets: self.routing.bucket_count(),
             non_empty_buckets: self.routing.non_empty_buckets(),
@@ -1495,9 +1546,22 @@ impl Node {
                 self.queue_candidate_hellos(now);
             }
             Body::Locate { origin, key, ttl } => {
-                if origin.id != from {
+                // The first hop comes from the origin itself. Forwarded hops
+                // come from a connected peer and must have spent some ttl.
+                let first_hop = origin.id == from;
+                if origin.id == self.local_id()
+                    || (!first_hop && (ttl >= LOCATE_TTL || !self.peers.contains_key(&from)))
+                {
                     return;
                 }
+                self.locate_seen.retain(|_, expiry| *expiry > now);
+                if self.locate_seen.contains_key(&(origin.id, key)) {
+                    // Same announcement arriving by another path.
+                    self.locate_duplicates += 1;
+                    return;
+                }
+                self.locate_seen
+                    .insert((origin.id, key), now + LOCATE_SEEN_MS);
                 self.locate_received += 1;
                 let my_distance = self.location_key ^ key;
                 let mut closer: Vec<(u64, PeerId, Endpoint)> = self
@@ -1520,7 +1584,7 @@ impl Node {
                     })
                     .collect();
                 closer.sort_by_key(|(distance, _, _)| *distance);
-                closer.truncate(LOCATE_FANOUT);
+                closer.truncate(LOCATE_FORWARD_FANOUT);
                 let mut forwarded_count = 0usize;
                 let mut terminal = false;
                 if ttl > 1 && !closer.is_empty() {

@@ -137,6 +137,7 @@ pub struct DhtInfo {
     pub received: u64,
     pub forwarded: u64,
     pub bootstraps: u64,
+    pub duplicates: u64,
     pub last_announce_age_ms: u64,
     pub buckets: usize,
     pub non_empty_buckets: usize,
@@ -151,6 +152,12 @@ pub struct DhtInfo {
     pub mainline_announces: u64,
     pub mainline_cycles: u64,
     pub mainline_last_cycle_age_ms: u64,
+    pub mainline_nodes6: usize,
+    pub mainline_timeouts: u64,
+    pub mainline_incoming: u64,
+    pub mainline_stored: usize,
+    pub mainline_external_ip: String,
+    pub mainline_announce_port: u16,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -314,13 +321,14 @@ impl Dashboard {
         ));
         let dht = &self.dht;
         out.push_str(&format!(
-            "\"dht\":{{\"location_key\":\"{}\",\"announcements\":{},\"locate_messages\":{},\"received\":{},\"forwarded\":{},\"bootstraps\":{},\"last_announce_age_ms\":{},\"buckets\":{},\"non_empty_buckets\":{},\"contacts\":{},\"findnode_sent\":{},\"findnode_received\":{},\"mainline_nodes\":{},\"mainline_queries\":{},\"mainline_responses\":{},\"mainline_tokens\":{},\"mainline_values\":{},\"mainline_announces\":{},\"mainline_cycles\":{},\"mainline_last_cycle_age_ms\":{}}},",
+            "\"dht\":{{\"location_key\":\"{}\",\"announcements\":{},\"locate_messages\":{},\"received\":{},\"forwarded\":{},\"bootstraps\":{},\"duplicates\":{},\"last_announce_age_ms\":{},\"buckets\":{},\"non_empty_buckets\":{},\"contacts\":{},\"findnode_sent\":{},\"findnode_received\":{},\"mainline_nodes\":{},\"mainline_queries\":{},\"mainline_responses\":{},\"mainline_tokens\":{},\"mainline_values\":{},\"mainline_announces\":{},\"mainline_cycles\":{},\"mainline_last_cycle_age_ms\":{},\"mainline_nodes6\":{},\"mainline_timeouts\":{},\"mainline_incoming\":{},\"mainline_stored\":{},\"mainline_external_ip\":\"{}\",\"mainline_announce_port\":{}}},",
             escape_json(&dht.location_key),
             dht.announcements,
             dht.locate_messages,
             dht.received,
             dht.forwarded,
             dht.bootstraps,
+            dht.duplicates,
             dht.last_announce_age_ms,
             dht.buckets,
             dht.non_empty_buckets,
@@ -334,7 +342,13 @@ impl Dashboard {
             dht.mainline_values,
             dht.mainline_announces,
             dht.mainline_cycles,
-            dht.mainline_last_cycle_age_ms
+            dht.mainline_last_cycle_age_ms,
+            dht.mainline_nodes6,
+            dht.mainline_timeouts,
+            dht.mainline_incoming,
+            dht.mainline_stored,
+            escape_json(&dht.mainline_external_ip),
+            dht.mainline_announce_port
         ));
         out.push_str("\"relay_hubs\":[");
         for (index, hub) in self.relay_hubs.iter().enumerate() {
@@ -1565,14 +1579,16 @@ function render(d) {
     card('Location key', `<code>${esc(dht.location_key || '?')}</code>`, 'base64'),
     card('Announcements', esc(dht.announcements || 0), 'Locate bursts'),
     card('Locate msgs sent', esc(dht.locate_messages || 0), 'queued'),
-    card('Received / forwarded', `${esc(dht.received || 0)} / ${esc(dht.forwarded || 0)}`),
+    card('Received / forwarded', `${esc(dht.received || 0)} / ${esc(dht.forwarded || 0)}`, `${esc(dht.duplicates || 0)} duplicates dropped`),
     card('Bootstrap dials', esc(dht.bootstraps || 0), 'terminal hops'),
     card('Kademlia buckets', `${esc(dht.non_empty_buckets || 0)} / ${esc(dht.buckets || 0)}`, 'non-empty / total'),
     card('Routing contacts', esc(dht.contacts || 0), 'stored peers'),
     card('FindNode', `${esc(dht.findnode_sent || 0)} / ${esc(dht.findnode_received || 0)}`, 'sent / received'),
-    card('Mainline nodes', esc(dht.mainline_nodes || 0), `${esc(dht.mainline_queries || 0)} queries / ${esc(dht.mainline_responses || 0)} replies`),
+    card('Mainline nodes', `${esc(dht.mainline_nodes || 0)} / ${esc(dht.mainline_nodes6 || 0)}`, `IPv4 / IPv6; ${esc(dht.mainline_queries || 0)} queries / ${esc(dht.mainline_responses || 0)} replies / ${esc(dht.mainline_timeouts || 0)} timeouts`),
     card('Mainline values', esc(dht.mainline_values || 0), `${esc(dht.mainline_tokens || 0)} tokens`),
-    card('Mainline announces', esc(dht.mainline_announces || 0), `${esc(dht.mainline_cycles || 0)} cycles`),
+    card('Mainline announces', esc(dht.mainline_announces || 0), `port ${esc(dht.mainline_announce_port || 0)}; ${esc(dht.mainline_cycles || 0)} cycles`),
+    card('Mainline serving', esc(dht.mainline_incoming || 0), `queries answered; ${esc(dht.mainline_stored || 0)} peers stored`),
+    card('Mainline external IP', esc(dht.mainline_external_ip || '?'), 'as DHT nodes see us'),
     card('Last announce', `${esc(dht.last_announce_age_ms || 0)} ms ago`),
   ].join('');
 
