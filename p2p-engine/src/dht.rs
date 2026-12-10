@@ -195,15 +195,20 @@ impl RoutingTable {
         self.full_rebuilds += 1;
     }
 
-    /// IDs in the buckets that can contain contacts near `target`, ordered by
-    /// XOR distance. The caller must still validate that peers are connected.
+    /// Up to [`K`] known contacts closest to `target` by XOR distance,
+    /// ordered by distance. All members are considered, not only the
+    /// K-capped bucket view: a crowded cell can hold hundreds of keys, and
+    /// the nearest child must not be hidden behind a more recently seen
+    /// contact. The result is capped at `K` even when `count` asks for more,
+    /// so one query never returns a whole cell. The caller must still
+    /// validate that returned peers are connected.
     pub fn closest(&self, target: u64, count: usize) -> Vec<(PeerId, u64)> {
         if self.local.is_none() {
             return Vec::new();
         }
         let target = target & KEY_MASK;
         let mut out: Vec<(u64, PeerId, u64)> = self
-            .buckets
+            .members
             .iter()
             .flatten()
             .chain(self.same_cell.iter())
@@ -216,7 +221,7 @@ impl RoutingTable {
             })
             .collect();
         out.sort_by_key(|(distance, id, _)| (*distance, *id));
-        out.truncate(count);
+        out.truncate(count.min(K));
         out.into_iter().map(|(_, id, key)| (id, key)).collect()
     }
 
@@ -367,6 +372,13 @@ pub fn base_cell_m(key: u64, earth: bool) -> (f64, f64) {
 /// search reaches at least as many players as it may render.
 pub const MIN_NEIGHBOUR_TARGET: usize = 8;
 
+/// Hierarchical cell queries stop refining at this level. A level-10 cell is
+/// about 10 m on map-local or Earth keys, far above the 1 cm base cell, so a
+/// dense cluster never makes the search drill down to square centimetres.
+pub const CELL_QUERY_MIN_LEVEL: u32 = 10;
+/// Maximum number of child levels queried below the first cell.
+pub const CELL_QUERY_MAX_STEPS: u32 = 4;
+
 /// Search scale by population, not distance: the smallest level whose search
 /// area (our level-`level` cell plus its three [`corner_neighbour_keys`]
 /// cells) holds at least `want` of the known players `others` (one key per
@@ -390,6 +402,51 @@ pub fn neighbour_level(key: u64, others: &[u64], want: usize) -> u32 {
         }
     }
     31
+}
+
+/// Smallest level whose **single** cell containing `key` holds at least
+/// `want` known players. Unlike [`neighbour_level`], the three corner cells do
+/// not count: this is the scale of "our side of the map" for the hierarchical
+/// cell query. Returns the widest level when fewer are known.
+pub fn cell_level(key: u64, others: &[u64], want: usize) -> u32 {
+    for level in 1..=31u32 {
+        let shift = 2 * level;
+        let cell = key >> shift;
+        let covered = others
+            .iter()
+            .filter(|other| (**other >> shift) == cell)
+            .count();
+        if covered >= want.max(1) {
+            return level;
+        }
+    }
+    31
+}
+
+/// Interleaved key at the centre of the level-`level` cell containing `key`.
+pub fn cell_center(key: u64, level: u32) -> u64 {
+    let level = level.clamp(1, 31);
+    let (x, y) = split_key(key);
+    let mask = u32::MAX << level;
+    let mid = 1u32 << (level - 1);
+    join_key((x & mask) | mid, (y & mask) | mid)
+}
+
+/// True when `key` lies in the same level-`level` quadtree cell as `root`.
+pub fn cell_contains(root: u64, level: u32, key: u64) -> bool {
+    let level = level.clamp(1, 31);
+    (root >> (2 * level)) == (key >> (2 * level))
+}
+
+/// Next child level to query after a cell response, or `None` when the
+/// response was not full, the cell is small enough, or the depth budget is
+/// spent.
+pub fn next_cell_level(level: u32, full: bool, steps: u32) -> Option<u32> {
+    if !full || level <= CELL_QUERY_MIN_LEVEL || steps >= CELL_QUERY_MAX_STEPS {
+        None
+    } else {
+        Some(level - 1)
+    }
 }
 
 fn bucket_index(local: u64, remote: u64) -> Option<usize> {
@@ -566,6 +623,52 @@ mod tests {
         assert_eq!(neighbour_level(me, &more, 9), 10);
         // Fewer than eight players known at all: widest search.
         assert_eq!(neighbour_level(me, &near[..3], MIN_NEIGHBOUR_TARGET), 31);
+    }
+
+    #[test]
+    fn closest_returns_nearest_from_a_crowded_bucket() {
+        // Every key differs from us at the same bit, so they all share one
+        // routing bucket. The K-capped recent view holds the last eight;
+        // a query must still return the eight nearest, not the eight newest.
+        let mut t = RoutingTable::new();
+        t.set_local(0);
+        let base = 1u64 << 40;
+        for n in 1..=100u64 {
+            t.upsert(id(n as u8), base | n, n);
+        }
+        let keys: Vec<u64> = t.closest(0, 8).into_iter().map(|(_, key)| key).collect();
+        assert_eq!(keys, (1..=8).map(|n| base | n).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cell_hierarchy_stays_inside_parent_cells() {
+        let base = 0x4000_0000u32;
+        let me = join_key(base, base);
+        let others: Vec<u64> = (0..10)
+            .map(|i| join_key(base + i, base + (i % 2)))
+            .collect();
+        let level = cell_level(me, &others, 8);
+        assert!(level <= 31);
+        let cell = me >> (2 * level);
+        let covered = others
+            .iter()
+            .filter(|other| (**other >> (2 * level)) == cell)
+            .count();
+        assert!(covered >= 8, "chosen cell only covers {covered}");
+
+        let center = cell_center(me, level);
+        assert!(cell_contains(me, level, center));
+        assert_eq!(center >> (2 * level), cell);
+        if let Some(child) = next_cell_level(level, true, 0) {
+            assert_eq!(cell_center(me, child) >> (2 * child), me >> (2 * child));
+            assert!(cell_contains(me, child, cell_center(me, child)));
+        }
+        assert_eq!(next_cell_level(CELL_QUERY_MIN_LEVEL, true, 0), None);
+        assert_eq!(next_cell_level(20, false, 0), None);
+        assert_eq!(
+            next_cell_level(20, true, CELL_QUERY_MAX_STEPS),
+            None
+        );
     }
 
     #[test]

@@ -122,6 +122,8 @@ const LOCATE_FANOUT: usize = 3;
 /// Neighbour-cell announcements and every forwarded hop go to one peer only.
 const LOCATE_FORWARD_FANOUT: usize = 1;
 const LOCATE_TTL: u8 = 4;
+/// Exact-key lookup plus up to five cell-hierarchy targets.
+const MAX_DHT_LOOKUPS: usize = 6;
 /// A `(origin, key)` Locate seen within this window is dropped as a duplicate.
 const LOCATE_SEEN_MS: u64 = 20_000;
 /// Location keys move with the cars. A key we did not get from the peer's own
@@ -564,10 +566,20 @@ impl TokenBucket {
 }
 
 #[derive(Clone, Debug)]
+struct CellLookup {
+    /// Our key when the hierarchy started; child cells stay under it.
+    root: u64,
+    level: u32,
+    /// Child levels already queried below this cell.
+    steps: u32,
+    child_started: bool,
+}
+
+#[derive(Clone, Debug)]
 struct DhtLookup {
-    target: u64,
-    queried: std::collections::HashSet<PeerId>,
-    started_ms: u64,
+    queried: HashSet<PeerId>,
+    /// `Some` for a cell-hierarchy query; `None` for the exact-key lookup.
+    cell: Option<CellLookup>,
 }
 
 /// A peer-to-peer node. Every participant runs one of these; there is no
@@ -592,7 +604,9 @@ pub struct Node {
     routing: RoutingTable,
     known_keys: HashMap<PeerId, KnownKey>,
     expired_keys: u64,
-    dht_lookup: Option<DhtLookup>,
+    /// Active FindNode lookups, keyed by target: the exact location key plus
+    /// the hierarchical cell targets below it.
+    dht_lookups: HashMap<u64, DhtLookup>,
     locate_announcements: u64,
     locate_messages: u64,
     locate_received: u64,
@@ -699,7 +713,7 @@ impl Node {
             routing: RoutingTable::new(),
             known_keys: HashMap::new(),
             expired_keys: 0,
-            dht_lookup: None,
+            dht_lookups: HashMap::new(),
             locate_announcements: 0,
             locate_messages: 0,
             locate_received: 0,
@@ -941,62 +955,123 @@ impl Node {
                 Some((key, descriptor.clone()))
             })
             .collect();
-        if out.len() < count {
-            for peer in self.peers.values() {
-                if let Some(key) = peer.location_key {
-                    if !out.iter().any(|(_, d)| d.id == peer.descriptor.id)
-                        && !peer.descriptor.endpoint.is_empty()
-                    {
-                        out.push((key, peer.descriptor.clone()));
-                    }
+        // Always merge connected peers, even when the routing table already
+        // returned a full K. A connected child can be missing from the
+        // K-capped routing view while still being closer than every routing
+        // contact; the query must consider it before truncating to K.
+        for peer in self.peers.values() {
+            if let Some(key) = peer.location_key {
+                if !out.iter().any(|(_, d)| d.id == peer.descriptor.id)
+                    && !peer.descriptor.endpoint.is_empty()
+                {
+                    out.push((key, peer.descriptor.clone()));
                 }
             }
         }
         out.sort_by_key(|(key, _)| key ^ target);
-        out.truncate(count);
+        out.truncate(count.min(dht::K));
         out
     }
 
     fn start_dht_lookup(&mut self, target: u64, now: u64) {
-        self.dht_lookup = Some(DhtLookup {
+        if !self.dht_lookups.contains_key(&target) && self.dht_lookups.len() >= MAX_DHT_LOOKUPS
+        {
+            if !self.evict_cell_lookup() {
+                return;
+            }
+        }
+        self.dht_lookups.insert(
             target,
-            queried: std::collections::HashSet::new(),
-            started_ms: now,
-        });
+            DhtLookup {
+                queried: HashSet::new(),
+                cell: None,
+            },
+        );
         self.query_dht(now);
     }
 
-    fn query_dht(&mut self, now: u64) {
-        let Some(lookup) = self.dht_lookup.clone() else {
-            return;
-        };
-        if lookup.queried.len() >= dht::MAX_LOOKUP_QUERIES {
-            return;
+    /// Drop the finest cell lookup when the active-lookup cap is reached.
+    fn evict_cell_lookup(&mut self) -> bool {
+        let victim = self
+            .dht_lookups
+            .iter()
+            .filter_map(|(target, lookup)| lookup.cell.as_ref().map(|cell| (cell.level, *target)))
+            .min_by_key(|(level, _)| *level)
+            .map(|(_, target)| target);
+        match victim {
+            Some(target) => {
+                self.dht_lookups.remove(&target);
+                true
+            }
+            None => false,
         }
-        let target = lookup.target;
-        let mut sent = 0usize;
-        for (_, descriptor) in self.dht_closest(target, dht::K) {
-            if lookup.queried.contains(&descriptor.id) || descriptor.id == self.local_id() {
+    }
+
+    fn start_cell_lookup(&mut self, root: u64, level: u32, steps: u32, now: u64) -> bool {
+        let level = level.clamp(1, 31);
+        let target = dht::cell_center(root, level);
+        if self.dht_lookups.contains_key(&target) {
+            return false;
+        }
+        if self.dht_lookups.len() >= MAX_DHT_LOOKUPS && !self.evict_cell_lookup() {
+            return false;
+        }
+        self.dht_lookups.insert(
+            target,
+            DhtLookup {
+                queried: HashSet::new(),
+                cell: Some(CellLookup {
+                    root,
+                    level,
+                    steps,
+                    child_started: false,
+                }),
+            },
+        );
+        self.query_dht(now);
+        true
+    }
+
+    fn query_dht(&mut self, now: u64) {
+        let targets: Vec<u64> = self.dht_lookups.keys().copied().collect();
+        for target in targets {
+            let remaining = self
+                .dht_lookups
+                .get(&target)
+                .map(|lookup| dht::MAX_LOOKUP_QUERIES.saturating_sub(lookup.queried.len()))
+                .unwrap_or(0);
+            if remaining == 0 {
                 continue;
             }
-            if sent >= dht::ALPHA {
-                break;
+            let mut sent = 0usize;
+            for (_, descriptor) in self.dht_closest(target, dht::K) {
+                if sent >= dht::ALPHA {
+                    break;
+                }
+                let already = self
+                    .dht_lookups
+                    .get(&target)
+                    .map(|lookup| lookup.queried.contains(&descriptor.id))
+                    .unwrap_or(true);
+                if already || descriptor.id == self.local_id() {
+                    continue;
+                }
+                if descriptor.endpoint.is_empty() {
+                    continue;
+                }
+                if let Some(lookup) = self.dht_lookups.get_mut(&target) {
+                    lookup.queried.insert(descriptor.id);
+                }
+                self.findnode_sent += 1;
+                self.queue_control_band(
+                    Some(descriptor.id),
+                    descriptor.endpoint,
+                    Body::FindNode { target },
+                    Some(Tier::Gossip),
+                    now,
+                );
+                sent += 1;
             }
-            if descriptor.endpoint.is_empty() {
-                continue;
-            }
-            if let Some(lookup) = self.dht_lookup.as_mut() {
-                lookup.queried.insert(descriptor.id);
-            }
-            self.findnode_sent += 1;
-            self.queue_control_band(
-                Some(descriptor.id),
-                descriptor.endpoint,
-                Body::FindNode { target },
-                Some(Tier::Gossip),
-                now,
-            );
-            sent += 1;
         }
     }
 
@@ -1040,10 +1115,20 @@ impl Node {
     /// Announce our location key toward the peers closest to it, and toward
     /// `neighbours` (keys of adjacent quadtree cells, see
     /// [`dht::corner_neighbour_keys`]) so peers just across a cell boundary
-    /// are found too. Returns the number of Locate messages sent. No wire
+    /// are found too. Also starts the hierarchical cell lookup from
+    /// `cell_start_level`: each full (K = 8) response refines into the child
+    /// cell containing us until a level returns fewer than K or the size/depth
+    /// floor is reached; `0` disables the hierarchy (used by routing tests
+    /// that only count Locate traffic). Returns the number of Locate messages
+    /// sent. No wire
     /// descriptor is changed; this is a routing hint used to bootstrap nearby
     /// peers.
-    pub fn announce_location(&mut self, key: u64, neighbours: &[u64]) -> usize {
+    pub fn announce_location(
+        &mut self,
+        key: u64,
+        neighbours: &[u64],
+        cell_start_level: u32,
+    ) -> usize {
         self.location_key = key;
         let now = self.now;
         let mut sends: Vec<(u64, PeerId, Endpoint)> = self
@@ -1065,7 +1150,13 @@ impl Node {
         let origin = self.local_descriptor(now);
         self.locate_announcements += 1;
         self.last_locate_announce = now;
+        // Replace the previous announce's hierarchy; keep the exact-key target
+        // (start_dht_lookup overwrites it below).
+        self.dht_lookups.retain(|_, lookup| lookup.cell.is_none());
         self.start_dht_lookup(key, now);
+        if cell_start_level > 0 {
+            self.start_cell_lookup(key, cell_start_level, 0, now);
+        }
         let count = sends.len();
         for (target, id, endpoint) in sends {
             self.locate_messages += 1;
@@ -2558,33 +2649,65 @@ impl Node {
             }
             Body::FindNodeResponse { target, peers } => {
                 self.findnode_received += 1;
-                let active_lookup =
-                    self.dht_lookup.as_ref().map(|lookup| lookup.target) == Some(target);
+                let lookup = self.dht_lookups.get(&target).cloned();
+                let full = peers.len() >= dht::K;
                 for (key, descriptor) in peers {
                     if descriptor.id == self.local_id() || descriptor.id == from {
                         continue;
+                    }
+                    // A cell response can contain peers outside the queried
+                    // cell when the responder knows few members. Only keep
+                    // children of that cell for a hierarchy lookup.
+                    if let Some(cell) = lookup.as_ref().and_then(|lookup| lookup.cell.as_ref()) {
+                        if !dht::cell_contains(cell.root, cell.level, key) {
+                            continue;
+                        }
                     }
                     self.learn_secondhand_key(descriptor.id, key, now);
                     self.add_dht_candidate(descriptor.clone(), now);
                     self.set_candidate_via(descriptor.id, from);
                 }
-                if active_lookup {
-                    // Iterative Kademlia step: ask newly returned contacts that
-                    // are closer than the current frontier.
+                if let Some(lookup) = lookup {
+                    // A full cell answer means the parent may contain more
+                    // children than one query can return; refine into the
+                    // child containing us.
+                    if full {
+                        if let Some(cell) = lookup.cell.as_ref() {
+                            if !cell.child_started {
+                                if let Some(next) =
+                                    dht::next_cell_level(cell.level, true, cell.steps)
+                                {
+                                    if let Some(parent) = self.dht_lookups.get_mut(&target) {
+                                        if let Some(parent_cell) = parent.cell.as_mut() {
+                                            parent_cell.child_started = true;
+                                        }
+                                    }
+                                    self.start_cell_lookup(
+                                        cell.root,
+                                        next,
+                                        cell.steps + 1,
+                                        now,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // Iterative Kademlia step: ask newly returned contacts
+                    // that are closer than the current frontier.
                     let mut sent = 0usize;
                     for (_, descriptor) in self.dht_closest(target, dht::K) {
                         if sent >= dht::ALPHA {
                             break;
                         }
                         let already = self
-                            .dht_lookup
-                            .as_ref()
+                            .dht_lookups
+                            .get(&target)
                             .map(|lookup| lookup.queried.contains(&descriptor.id))
                             .unwrap_or(true);
                         if already || descriptor.id == from || descriptor.endpoint.is_empty() {
                             continue;
                         }
-                        if let Some(lookup) = self.dht_lookup.as_mut() {
+                        if let Some(lookup) = self.dht_lookups.get_mut(&target) {
                             lookup.queried.insert(descriptor.id);
                         }
                         self.findnode_sent += 1;
@@ -4126,6 +4249,136 @@ fn user_jitter(hash: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cell_refine_fixture(
+        peers: usize,
+    ) -> (Node, u64, u32, u64, Vec<(u64, PeerDescriptor)>) {
+        let net = crate::InMemoryNetwork::new();
+        let session = crate::session_id("cell-refine-test");
+        let local = PeerId::from_u64(7);
+        let t = net.attach(local, session, b"local".to_vec());
+        let mut node = Node::new(local, NodeConfig::new(session), Box::new(t));
+        node.set_position(Vec3::ZERO);
+
+        let root = dht::join_key(0x4000_0000, 0x4000_0000);
+        let level = 20u32;
+        assert!(node.start_cell_lookup(root, level, 0, 0));
+        let target = dht::cell_center(root, level);
+        let cell = root >> (2 * level);
+        let peers = (1..=peers as u64)
+            .map(|n| {
+                let key = (cell << (2 * level)) | n;
+                (
+                    key,
+                    PeerDescriptor::new(
+                        PeerId::from_u64(100 + n),
+                        format!("p{n}").into_bytes(),
+                        Vec3::ZERO,
+                        Radii::default(),
+                        Radii::default(),
+                    ),
+                )
+            })
+            .collect();
+        (node, session, level, target, peers)
+    }
+
+    fn feed_find_node_response(
+        node: &mut Node,
+        session: u64,
+        target: u64,
+        peers: Vec<(u64, PeerDescriptor)>,
+    ) {
+        let from = PeerId::from_u64(99);
+        let envelope = Envelope::new(
+            session,
+            from,
+            Vec3::ZERO,
+            1,
+            0,
+            Body::FindNodeResponse { target, peers },
+        );
+        let packet = Inbound {
+            from: Some(from),
+            addr: b"peer".to_vec(),
+            reply: b"peer".to_vec(),
+            data: envelope.encode(),
+        };
+        let mut events = Vec::new();
+        node.handle_inbound(packet, 1, &mut events);
+    }
+
+    #[test]
+    fn full_cell_response_refines_into_the_child_cell() {
+        let (mut node, session, level, target, peers) = cell_refine_fixture(dht::K);
+        assert!(peers
+            .iter()
+            .all(|(key, _)| dht::cell_contains(
+                // root recovered from the cell's high bits
+                (target >> (2 * level)) << (2 * level),
+                level,
+                *key
+            )));
+        feed_find_node_response(&mut node, session, target, peers);
+
+        let parent = node.dht_lookups.get(&target).expect("parent lookup");
+        assert!(parent
+            .cell
+            .as_ref()
+            .expect("parent cell")
+            .child_started);
+        let root = (target >> (2 * level)) << (2 * level);
+        let child_target = dht::cell_center(root, level - 1);
+        let child = node
+            .dht_lookups
+            .get(&child_target)
+            .expect("child lookup");
+        let child_cell = child.cell.as_ref().expect("child cell");
+        assert_eq!(child_cell.level, level - 1);
+        assert_eq!(child_cell.steps, 1);
+        assert_eq!(node.candidates.len(), dht::K);
+    }
+
+    #[test]
+    fn short_cell_response_does_not_refine() {
+        let (mut node, session, level, target, peers) = cell_refine_fixture(dht::K - 1);
+        feed_find_node_response(&mut node, session, target, peers);
+        let root = (target >> (2 * level)) << (2 * level);
+        assert!(node.dht_lookups.get(&target).is_some());
+        assert!(!node
+            .dht_lookups
+            .get(&target)
+            .expect("parent")
+            .cell
+            .as_ref()
+            .expect("cell")
+            .child_started);
+        assert!(!node
+            .dht_lookups
+            .contains_key(&dht::cell_center(root, level - 1)));
+    }
+
+    #[test]
+    fn hierarchical_cell_lookup_starts_at_the_cell_centre() {
+        let net = crate::InMemoryNetwork::new();
+        let session = crate::session_id("cell-lookup-test");
+        let id = PeerId::from_u64(7);
+        let t = net.attach(id, session, b"A".to_vec());
+        let mut node = Node::new(id, NodeConfig::new(session), Box::new(t));
+        node.set_position(Vec3::ZERO);
+
+        let root = dht::join_key(0x4000_0000, 0x4000_0000);
+        let level = 20u32;
+        assert!(node.start_cell_lookup(root, level, 0, 0));
+        let target = dht::cell_center(root, level);
+        let lookup = node.dht_lookups.get(&target).expect("cell lookup");
+        let cell = lookup.cell.as_ref().expect("cell state");
+        assert_eq!(cell.level, level);
+        assert_eq!(cell.steps, 0);
+        assert!(dht::cell_contains(root, level, target));
+        // The same cell is never queued twice.
+        assert!(!node.start_cell_lookup(root, level, 0, 0));
+    }
 
     #[test]
     fn token_bucket_refills_and_limits() {

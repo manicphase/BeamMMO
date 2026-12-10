@@ -1163,7 +1163,7 @@ fn locate_is_forwarded_past_the_first_hop_and_deduplicated() {
     nodes[2].set_location_key(kb);
     nodes[2].set_peer_location_key(pid(160), Some(ks));
 
-    assert_eq!(nodes[1].announce_location(ka, &[]), 1);
+    assert_eq!(nodes[1].announce_location(ka, &[], 0), 1);
     let events = run(&mut nodes, 3050, 4000, 50);
     let at_b: Vec<&NodeEvent> = events
         .iter()
@@ -1178,7 +1178,7 @@ fn locate_is_forwarded_past_the_first_hop_and_deduplicated() {
     assert_eq!(nodes[0].dht_stats().forwarded, 1);
 
     // The same announcement again within the window is dropped at the seed.
-    nodes[1].announce_location(ka, &[]);
+    nodes[1].announce_location(ka, &[], 0);
     run(&mut nodes, 4050, 5000, 50);
     assert_eq!(nodes[0].dht_stats().duplicates, 1);
     assert_eq!(nodes[0].dht_stats().forwarded, 1);
@@ -1242,7 +1242,7 @@ fn far_location_dht_contacts_are_dialled_and_kept_alive() {
     nodes[2].set_peer_location_key(pid(180), Some(ks));
 
     // A's Locate ends at B, which dials A despite the distance.
-    nodes[1].announce_location(ka, &[]);
+    nodes[1].announce_location(ka, &[], 0);
     run(&mut nodes, 3050, 4500, 50);
     assert!(nodes[2].peer_snapshot(pid(181)).is_some(), "B should dial A");
     // The runtime sets keys from positions on Discovered; do the same here.
@@ -1307,7 +1307,7 @@ fn open_peer_asks_a_nat_peer_found_by_findnode_to_dial_back() {
     nodes[1].set_peer_location_key(pid(190), Some(ks));
     nodes[2].set_location_key(kb);
     nodes[2].set_peer_location_key(pid(190), Some(ks));
-    assert_eq!(nodes[2].announce_location(kb, &[]), 1);
+    assert_eq!(nodes[2].announce_location(kb, &[], 0), 1);
     run(&mut nodes, 3050, 15_000, 50);
 
     assert_eq!(nodes[1].dht_stats().received, 0, "A never hears B's Locate");
@@ -1355,7 +1355,7 @@ fn connect_request_follows_the_locate_path_back_over_two_hops() {
     nodes[2].set_peer_location_key(pid(200), Some(k1));
     nodes[3].set_location_key(kb);
     nodes[3].set_peer_location_key(pid(201), Some(k2));
-    assert_eq!(nodes[2].announce_location(ka, &[]), 1);
+    assert_eq!(nodes[2].announce_location(ka, &[], 0), 1);
     run(&mut nodes, 3050, 15_000, 50);
 
     assert!(nodes[3].dht_stats().received >= 1, "the Locate reached B");

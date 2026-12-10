@@ -1395,10 +1395,23 @@ impl Agent {
                     let target = (self.max_render_cars as usize)
                         .max(crate::dht::MIN_NEIGHBOUR_TARGET);
                     let level = crate::dht::neighbour_level(key, &known, target);
+                    // A cell hierarchy only makes sense once a cell is
+                    // crowded enough to hit the K = 8 response cap; it starts
+                    // at the smallest cell holding 8 known players, not at the
+                    // (possibly larger) render target. Sparse swarms rely on
+                    // the exact-key lookup and Locate.
+                    let cell_want = crate::dht::MIN_NEIGHBOUR_TARGET;
+                    let cell_level = if known.len() >= cell_want {
+                        crate::dht::cell_level(key, &known, cell_want)
+                    } else {
+                        0
+                    };
                     let quadrant = (level, crate::dht::cell_quadrant(key, level));
                     if self.locate_quadrant != Some(quadrant) || self.now >= self.next_locate_refresh {
                         let neighbours = crate::dht::corner_neighbour_keys(key, level);
-                        let sent = self.node.announce_location(key, &neighbours);
+                        let sent =
+                            self.node
+                                .announce_location(key, &neighbours, cell_level);
                         if sent > 0 {
                             self.locate_quadrant = Some(quadrant);
                             self.next_locate_refresh = self.now + 30_000;
@@ -1406,7 +1419,7 @@ impl Agent {
                                 crate::dht::base_cell_m(key, self.local_anchor.is_some());
                             let scale = (1u64 << level) as f64;
                             self.log(format!(
-                                "DHT announce {b64} level={level} (cell {:.2}x{:.2} m, target {target} of {} known player(s)) -> {sent} Locate(s), {} neighbour cell(s)",
+                                "DHT announce {b64} level={level} query={cell_level} (cell {:.2}x{:.2} m, target {target} of {} known player(s)) -> {sent} Locate(s), {} neighbour cell(s)",
                                 cx * scale,
                                 cy * scale,
                                 known.len(),
