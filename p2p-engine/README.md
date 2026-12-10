@@ -464,7 +464,7 @@ with `POST /api/admin/revoke {"name":"alice"}`.
 | `--web-bind <ADDR>` | `127.0.0.1` | Dashboard bind address. |
 | `--no-web` | off | Disable the dashboard. |
 | `--host` | off | Act as bootstrap seed and relay for others (and play locally). |
-| `--bt-dht` | off | Opt-in Mainline BitTorrent DHT (BEP 5/32) discovery: announces the public P2P TCP port under the session infohash and acts as a full DHT node. |
+| `--bt-dht` | off | Opt-in Mainline BitTorrent DHT (BEP 5/32) discovery: announces the public P2P TCP port under the session infohash, acts as a full DHT node, and powers the dashboard's public map player counts. |
 | `--no-bt-dht` | off | Disable Mainline DHT discovery. |
 | `--seed-only`, `--no-game` | off | Headless public seed/relay; binds no game port. Implies `--host`. |
 | `--private`, `--hide-ip` | off | Relay every peer frame via the seed, advertise no endpoint (requires `--seed`). |
@@ -502,11 +502,17 @@ The dashboard at `http://127.0.0.1:8420/` refreshes once a second and shows:
   * a **Make server public** action with explicit LAN/public/private state;
 * a **DHT location routing** panel with the local key and Locate/bootstrap
   counters, plus per-peer keys;
+* a **Maps & public players** browser listing the built-in maps with the number
+  of peers announcing `<map>_public` in the public Mainline DHT (requires
+  `--bt-dht`; counts are approximate and include announcements from the last
+  ~30 minutes);
 * recent events (launcher, relay, promotion/demotion, fast paths, NAT, cache,
   bootstrap additions, public-mapping requests and DHT announcements/Locate
   hops).
 
-The same data is available as JSON at `/api/status`; `/healthz` returns `ok`.
+The same data is available as JSON at `/api/status`; `/api/maps` returns just
+the map census and `POST /api/maps/refresh` starts a new scan. `/healthz`
+returns `ok`.
 The dashboard's bootstrap actions are plain local HTTP endpoints:
 
 ```bash

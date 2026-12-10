@@ -41,6 +41,7 @@ pub enum DashboardAction {
     LaunchBeamMp,
     SetMaxRenderCars(u32),
     SetBtDht(bool),
+    RefreshMaps,
     SetRenderAuto {
         enabled: bool,
         target_ups: u32,
@@ -160,6 +161,72 @@ pub struct DhtInfo {
     pub mainline_announce_port: u16,
 }
 
+/// One map row in the public-player browser.
+#[derive(Clone, Debug, Default)]
+pub struct MapRow {
+    pub id: String,
+    pub label: String,
+    /// Public swarm key, e.g. `italy_public`.
+    pub key: String,
+    /// Players announced for the public swarm; `None` until known.
+    pub players: Option<u32>,
+    /// True when this is the map the running game reports.
+    pub current: bool,
+}
+
+/// Public Mainline DHT census for the map browser.
+#[derive(Clone, Debug, Default)]
+pub struct MapsInfo {
+    /// False when Mainline DHT is disabled (or private mode is active).
+    pub enabled: bool,
+    pub running: bool,
+    /// Age of the last completed scan; 0 before the first scan.
+    pub updated_age_ms: u64,
+    pub nodes: usize,
+    pub queries: u64,
+    pub responses: u64,
+    /// Sum of the known per-map counts.
+    pub total: u32,
+    pub note: String,
+    pub rows: Vec<MapRow>,
+}
+
+impl MapsInfo {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push_str(&format!(
+            "{{\"enabled\":{},\"running\":{},\"updated_age_ms\":{},\"nodes\":{},\"queries\":{},\"responses\":{},\"total\":{},\"note\":\"{}\",\"rows\":[",
+            self.enabled,
+            self.running,
+            self.updated_age_ms,
+            self.nodes,
+            self.queries,
+            self.responses,
+            self.total,
+            escape_json(&self.note)
+        ));
+        for (index, row) in self.rows.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let players = match row.players {
+                Some(players) => players.to_string(),
+                None => "null".to_string(),
+            };
+            out.push_str(&format!(
+                "{{\"id\":\"{}\",\"label\":\"{}\",\"key\":\"{}\",\"players\":{},\"current\":{}}}",
+                escape_json(&row.id),
+                escape_json(&row.label),
+                escape_json(&row.key),
+                players,
+                row.current
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Dashboard {
     pub version: String,
@@ -208,6 +275,7 @@ pub struct Dashboard {
     pub download_bps: u32,
     pub bands: BandSnapshot,
     pub dht: DhtInfo,
+    pub maps: MapsInfo,
     pub peers: Vec<PeerRow>,
     pub locals: Vec<VehicleRow>,
     pub remotes: Vec<RemoteRow>,
@@ -350,6 +418,7 @@ impl Dashboard {
             escape_json(&dht.mainline_external_ip),
             dht.mainline_announce_port
         ));
+        out.push_str(&format!("\"maps\":{},", self.maps.to_json()));
         out.push_str("\"relay_hubs\":[");
         for (index, hub) in self.relay_hubs.iter().enumerate() {
             if index > 0 {
@@ -638,6 +707,19 @@ fn handle_client(
                 head_only,
             )
         }
+        ("GET" | "HEAD", "/api/maps") => {
+            let body = dashboard
+                .lock()
+                .map(|dashboard| dashboard.maps.to_json())
+                .unwrap_or_else(|_| "{}".to_string());
+            respond(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+                head_only,
+            )
+        }
         ("GET" | "HEAD", "/healthz") => respond(
             &mut stream,
             "200 OK",
@@ -880,6 +962,18 @@ fn handle_client(
                 head_only,
             )
         }
+        ("POST", "/api/maps/refresh") => {
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::RefreshMaps);
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
         ("POST", "/api/render") => {
             let Some(max_cars) = json_u64(&body, "max_cars")
                 .and_then(|value| u32::try_from(value).ok())
@@ -1099,6 +1193,11 @@ select{min-width:250px}
 a{color:var(--blue)}
 .table-scroll{max-height:360px;overflow:auto;border:1px solid var(--line);border-radius:6px}
 .table-scroll table{min-width:760px}
+#mapsPanel .table-scroll{max-height:280px}
+#maps{min-width:460px}
+#maps th,#maps td{padding:3px 8px;font-size:12px}
+#maps th:last-child,#maps td:last-child{text-align:right;width:105px}
+#maps .tag{font-size:10px;padding:0 4px}
 </style>
 </head>
 <body>
@@ -1131,6 +1230,16 @@ a{color:var(--blue)}
       <span id="sessionMsg" class="sub"></span>
     </div>
     <small class="muted">Swarm key template is <code>&lt;map&gt;_&lt;key&gt;</code>, e.g. <code>italy_public</code>. The map comes from the running game; changing the key recreates the session and reconnects the native client.</small>
+  </section>
+  <section class="panel" id="mapsPanel">
+    <h2>Maps &amp; public players</h2>
+    <div class="row">
+      <span class="sub muted" id="mapsNote">waiting for the first scan</span>
+      <button id="mapsRefresh" onclick="refreshMaps()">Refresh counts</button>
+      <span id="mapsMsg" class="sub"></span>
+    </div>
+    <div class="table-scroll"><table id="maps"></table></div>
+    <small class="muted">Counts are distinct P2P endpoints announcing <code>&lt;map&gt;_public</code> on the public Mainline BitTorrent DHT (BEP 5), scanned every 5 minutes. Announcements can remain visible for about 30 minutes after a player leaves. Enable Mainline DHT under Bootstrap &amp; internet to use this panel.</small>
   </section>
   <section class="panel" id="networkPanel">
     <h2>Network ports</h2>
@@ -1216,18 +1325,10 @@ const fmtDur = ms => { ms=Number(ms)||0; const s=Math.floor(ms/1000); const h=Ma
 const fmtPct = v => (Number(v||0)*100).toFixed(0)+'%';
 const cls = (ok, yes='ok', no='no') => ok ? yes : no;
 let lastLogLength = 0;
+let mapsSignature = '';
 
 function card(k, v, s='') { return `<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div><div class="s">${esc(s)}</div></div>`; }
 
-const LEVELS = [
-  ['italy','Italy'], ['gridmap_v2','Gridmap v2'], ['west_coast_usa','West Coast USA'],
-  ['east_coast_usa','East Coast USA'], ['johnson_valley','Johnson Valley'], ['utah','Utah'],
-  ['hirochi_raceway','Hirochi Raceway'], ['jungle_rock_island','Jungle Rock Island'],
-  ['small_island','Small Island'], ['glow_city','Glow City'], ['derby','Derby'],
-  ['Cliff','Cliff'], ['Industrial','Industrial'], ['automation_test_track','Automation Test Track'],
-  ['driver_training','Driver Training'], ['garage_v2','Garage v2'], ['showroom_v2','Showroom v2'],
-  ['smallgrid','Small Grid'], ['template','Template']
-];
 let sessionInitialized = false;
 let currentMap = '';
 let portsDirty = false;
@@ -1267,6 +1368,52 @@ function updateSessionLabels() {
   const level = currentMap;
   const key = $('serverKey').value.trim() || 'public';
   $('publicKey').textContent = level ? 'Swarm key: ' + level + '_' + key : 'Waiting for the running game to report its map';
+}
+
+function renderMaps(d) {
+  const maps = d.maps || {};
+  const rows = maps.rows || [];
+  const enabled = !!maps.enabled;
+  const running = !!maps.running;
+  const known = rows.some(r => r.players !== null && r.players !== undefined);
+  const age = Number(maps.updated_age_ms || 0);
+  let note;
+  if (!enabled) note = 'Mainline DHT is off — enable it under Bootstrap & internet to count public players.';
+  else if (running) note = 'Scanning the public Mainline DHT…';
+  else if (!known) note = 'Waiting for the first public DHT scan…';
+  else if (maps.note) note = maps.note;
+  else note = `Updated ${fmtDur(age)} ago · ${Number(maps.nodes || 0)} DHT nodes · ${Number(maps.responses || 0)}/${Number(maps.queries || 0)} replies`;
+  $('mapsNote').textContent = note;
+  $('mapsNote').className = enabled && !maps.note ? 'sub muted' : 'sub warn';
+  $('mapsRefresh').disabled = !enabled || running;
+  // Rebuild the table only when a count or the running map changes; the
+  // status poll runs every second but DHT scans are minutes apart.
+  const signature = enabled + '|' + rows.map(r => `${r.id}:${r.players === null || r.players === undefined ? '?' : r.players}:${r.current ? 1 : 0}`).join(',');
+  if ($('maps').innerHTML === '' || signature !== mapsSignature) {
+    mapsSignature = signature;
+    const head = '<tr><th>Map</th><th>Public swarm key</th><th>Public players</th></tr>';
+    $('maps').innerHTML = head + rows.map(r => {
+      const unknown = r.players === null || r.players === undefined;
+      const value = unknown ? (enabled ? '…' : '—') : Number(r.players);
+      const cls = unknown ? 'muted' : (Number(r.players) > 0 ? 'ok' : 'muted');
+      const tag = r.current ? ' <span class="tag blue">running</span>' : '';
+      return `<tr><td title="${esc(r.id)}">${esc(r.label)}${tag}</td><td><code>${esc(r.key)}</code></td><td class="${cls}" title="Peers announcing ${esc(r.key)} on the public Mainline DHT">${value}</td></tr>`;
+    }).join('');
+  }
+  return {enabled, known, total: Number(maps.total || 0)};
+}
+
+async function refreshMaps() {
+  const msg = $('mapsMsg');
+  msg.textContent = 'Requesting a new DHT scan…';
+  try {
+    const response = await fetch('/api/maps/refresh', {method: 'POST'});
+    if (!response.ok) throw new Error(await response.text());
+    msg.textContent = 'Scan requested; counts update when it finishes.';
+  } catch (error) {
+    msg.textContent = 'Could not refresh: ' + error.message;
+  }
+  setTimeout(() => { msg.textContent = ''; }, 10000);
 }
 
 function renderName(d) {
@@ -1481,6 +1628,7 @@ function render(d) {
   }
   renderBandwidth(d);
   renderPorts(d);
+  renderMaps(d);
   renderName(d);
   renderSimplify(d);
   $('mode').textContent = d.mode;
@@ -1517,10 +1665,15 @@ function render(d) {
     lagDetail = `map loaded; no local vehicle yet · oldest peer ${peerAge}s`;
   }
   const lagClass = lagValue === 'OK' ? 'ok' : (['idle','SYNCING','WAITING','SOLO'].includes(lagValue) ? 'no' : 'bad');
+  const maps = d.maps || {};
+  const mapRows = maps.rows || [];
+  const mapKnown = mapRows.some(r => r.players !== null && r.players !== undefined);
+  const publicPlayers = maps.enabled ? (mapKnown ? Number(maps.total || 0) : '…') : '—';
   $('cards').innerHTML = [
     card('Lag', `<span class="${lagClass}">${esc(lagValue)}</span>`, lagDetail),
     card('Version', esc(d.version || '?'), 'agent build'),
     card('Peers', st.peers_known, `${st.active} active · ${st.candidates} candidates`),
+    card('Public players', publicPlayers, maps.enabled ? 'on public map swarms' : 'Mainline DHT off'),
     card('Realtime', st.realtime, `low ${st.lowfreq} · gossip ${st.gossip}`),
     card('Relayed', st.relayed, 'via seed'),
     card('UDP fast paths', st.fast_paths, `${st.fast_messages_sent} datagrams sent`),
@@ -1676,6 +1829,38 @@ mod tests {
     }
 
     #[test]
+    fn maps_info_json_handles_unknown_counts() {
+        let info = MapsInfo {
+            enabled: true,
+            running: false,
+            total: 3,
+            rows: vec![
+                MapRow {
+                    id: "italy".into(),
+                    label: "Italy".into(),
+                    key: "italy_public".into(),
+                    players: Some(3),
+                    current: true,
+                },
+                MapRow {
+                    id: "utah".into(),
+                    label: "Utah".into(),
+                    key: "utah_public".into(),
+                    players: None,
+                    current: false,
+                },
+            ],
+            ..MapsInfo::default()
+        };
+        let json = info.to_json();
+        assert!(json.contains("\"players\":3"), "{json}");
+        assert!(json.contains("\"players\":null"), "{json}");
+        assert!(json.contains("\"current\":true"), "{json}");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed["rows"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
     fn dashboard_json_contains_key_sections() {
         let dashboard = Dashboard {
             name: "Alice".into(),
@@ -1691,6 +1876,7 @@ mod tests {
         for key in [
             "\"name\":\"Alice\"",
             "\"peers_known\":3",
+            "\"maps\":{",
             "\"peers\":[",
             "\"logs\":[",
         ] {

@@ -348,6 +348,8 @@ struct Agent {
     nat_rx: Receiver<NatReport>,
     /// Mainline DHT discovery thread; dropping it stops the thread.
     bt_dht: Option<crate::mainline::Handle>,
+    /// Public map player census; dropping it stops the thread.
+    map_census: Option<crate::mainline::CensusHandle>,
     /// Request another public port-mapping attempt.
     nat_cmd_tx: mpsc::Sender<ForwardRequest>,
     nat_pending: bool,
@@ -457,6 +459,16 @@ impl Agent {
             Some(crate::mainline::spawn(
                 session,
                 Self::endpoint_port(&public_endpoint).unwrap_or(p2p_port),
+            ))
+        } else {
+            None
+        };
+        // The map browser counts players on every public map swarm. It is
+        // read-only (get_peers) but still talks to the public DHT, so it
+        // follows the same opt-in as discovery.
+        let map_census = if cfg.bt_dht && !cfg.private_mode && !cfg.no_web {
+            Some(crate::mainline::spawn_census(
+                crate::agent::maps::census_targets(),
             ))
         } else {
             None
@@ -877,6 +889,7 @@ impl Agent {
             connection: None,
             nat_rx,
             bt_dht,
+            map_census,
             nat_cmd_tx,
             nat_pending,
             nat_reported: false,
@@ -925,6 +938,51 @@ impl Agent {
 
     fn log(&self, message: impl Into<String>) {
         web::push_log(&self.logs, message);
+    }
+
+    /// Public player census for the dashboard map browser.
+    fn maps_info(&self) -> web::MapsInfo {
+        let current = self.cfg.map_name();
+        let mut info = web::MapsInfo {
+            enabled: self.map_census.is_some(),
+            ..web::MapsInfo::default()
+        };
+        for map in crate::agent::maps::MAPS {
+            info.rows.push(web::MapRow {
+                id: map.id.to_string(),
+                label: map.label.to_string(),
+                key: crate::agent::maps::public_key(map.id),
+                players: None,
+                current: map.id == current,
+            });
+        }
+        if let Some(handle) = &self.map_census {
+            if let Ok(snapshot) = handle.snapshot.lock() {
+                info.running = snapshot.running;
+                info.nodes = snapshot.nodes;
+                info.queries = snapshot.queries;
+                info.responses = snapshot.responses;
+                info.note = snapshot.note.clone();
+                if snapshot.finished_epoch_ms > 0 {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    info.updated_age_ms = now.saturating_sub(snapshot.finished_epoch_ms);
+                }
+                let mut total = 0u32;
+                for (row, count) in info.rows.iter_mut().zip(snapshot.counts.iter()) {
+                    row.players = count.map(|count| count as u32);
+                    total = total.saturating_add(row.players.unwrap_or(0));
+                }
+                info.total = total;
+            }
+        } else if self.cfg.private_mode {
+            info.note = "private mode: public map counts are unavailable".to_string();
+        } else if !self.cfg.bt_dht {
+            info.note = "Mainline DHT is off".to_string();
+        }
+        info
     }
 
     fn refresh_dashboard(&self) {
@@ -1109,6 +1167,7 @@ impl Agent {
                 now.saturating_sub(mainline.last_cycle_epoch_ms)
             },
         };
+        dashboard.maps = self.maps_info();
         let local_position = self.local_game_position();
         dashboard.peers = self
             .node
@@ -1507,6 +1566,14 @@ impl Agent {
                         if enabled { "enabled" } else { "disabled" }
                     ));
                     self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
+                }
+                web::DashboardAction::RefreshMaps => {
+                    if let Some(handle) = &self.map_census {
+                        handle.request_refresh();
+                        self.log("map census: refresh requested");
+                    } else {
+                        self.log("map census unavailable (Mainline DHT disabled)");
+                    }
                 }
                 web::DashboardAction::SetMaxRenderCars(max_cars) => {
                     self.cfg.auto_render = false;
