@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="0.2.0_standalone"
+VERSION="0.3.0_standalone"
 OUT="$ROOT/dist/installers"
 GUEST="$ROOT/dist/BeamMMO-Guest"
 STAGE="$OUT/stage"
@@ -38,6 +38,8 @@ ln -s /opt/beammo/start-agent.sh "$STAGE/linux/usr/bin/beammo"
 chmod 755 "$STAGE/linux/opt/beammo/beam-p2p-agent" "$STAGE/linux/opt/beammo/start-agent.sh"
 cp "$ROOT/packaging/linux/control" "$STAGE/linux/DEBIAN/control"
 chmod 644 "$STAGE/linux/DEBIAN/control"
+cp "$ROOT/packaging/linux/postinst" "$ROOT/packaging/linux/postrm" "$STAGE/linux/DEBIAN/"
+chmod 755 "$STAGE/linux/DEBIAN/postinst" "$STAGE/linux/DEBIAN/postrm"
 dpkg-deb --build --root-owner-group "$STAGE/linux" "$OUT/beammo_${VERSION}_amd64.deb"
 
 rm -rf "$STAGE"

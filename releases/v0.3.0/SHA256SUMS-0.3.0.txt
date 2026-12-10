@@ -1,0 +1,2 @@
+f1b4d20afc45dfb25e0bb5cefeb768e050fe4ca562e6ab91eda50ed2000707f2 *BeamMMO-Setup-0.3.0_standalone.exe
+62594a6ff108c16e4ab187157ef7cd6958bc039d716bf9f5cc6149b571fab412 *beammo_0.3.0_standalone_amd64.deb
