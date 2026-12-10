@@ -9,3 +9,8 @@ Fix:
 - `MPVehicleGE.resendLocalVehicles()` iterates loaded local vehicles and calls
   the existing `sendVehicleSpawn()` without deleting or respawning them.
 - `BeamMMONative` detects launcher false->true transitions and calls it once.
+
+**2026-12-09:** this fix never worked. `veh.isLocal` does not exist on
+`getAllVehicles()` scene objects, so the logs always say "re-announced 0".
+It is fixed in `notes/2026-12-09-join-missing-os-reannounce.md`, which also adds
+the agent-driven `Oa:` request.

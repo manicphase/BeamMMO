@@ -255,6 +255,14 @@ pub fn session_infohash(session: u64) -> [u8; 20] {
     id_for(session, 0x11)
 }
 
+/// Infohash under which players announce their P2P *UDP* port (the fast
+/// path). Two players who are both behind NAT find each other here and punch
+/// a UDP path; neither can accept the TCP connection announced under
+/// [`session_infohash`].
+pub fn udp_session_infohash(session: u64) -> [u8; 20] {
+    id_for(session, 0x12)
+}
+
 fn random_u64() -> u64 {
     let mut h = RandomState::new().build_hasher();
     h.write_u128(
@@ -959,6 +967,15 @@ fn resolve_bootstraps(v4: bool, v6: bool) -> Vec<SocketAddr> {
 }
 
 pub fn spawn(session: u64, announce_port: u16) -> Handle {
+    spawn_infohash(session_infohash(session), announce_port)
+}
+
+/// Announce and look up the UDP fast-path port (see [`udp_session_infohash`]).
+pub fn spawn_udp(session: u64, announce_port: u16) -> Handle {
+    spawn_infohash(udp_session_infohash(session), announce_port)
+}
+
+fn spawn_infohash(infohash: [u8; 20], announce_port: u16) -> Handle {
     let (tx, rx) = channel();
     let stats = Arc::new(Mutex::new(Stats::default()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -973,7 +990,7 @@ pub fn spawn(session: u64, announce_port: u16) -> Handle {
                 return;
             }
             let mut dht = Dht::new(
-                session_infohash(session),
+                infohash,
                 random_id(),
                 port_thread.load(Ordering::Relaxed),
             );
@@ -1648,6 +1665,7 @@ mod tests {
     fn session_infohash_is_stable() {
         // Wire contract with 0.1.18 and earlier: must never change.
         assert_eq!(session_infohash(42), id_for(42, 0x11));
+        assert_ne!(udp_session_infohash(42), session_infohash(42));
         assert_ne!(random_id(), random_id());
     }
 

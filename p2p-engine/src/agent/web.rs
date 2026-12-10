@@ -40,7 +40,6 @@ pub enum DashboardAction {
     },
     LaunchBeamMp,
     SetMaxRenderCars(u32),
-    SetBtDht(bool),
     RefreshMaps,
     SetRenderAuto {
         enabled: bool,
@@ -139,12 +138,20 @@ pub struct DhtInfo {
     pub forwarded: u64,
     pub bootstraps: u64,
     pub duplicates: u64,
+    pub expired_keys: u64,
+    pub full_rebuilds: u64,
+    pub partial_rebuilds: u64,
+    pub keepalive_contacts: usize,
+    pub keepalives: u64,
     pub last_announce_age_ms: u64,
     pub buckets: usize,
     pub non_empty_buckets: usize,
     pub contacts: usize,
     pub findnode_sent: u64,
     pub findnode_received: u64,
+    pub connect_sent: u64,
+    pub connect_forwarded: u64,
+    pub connect_answered: u64,
     pub mainline_nodes: usize,
     pub mainline_queries: u64,
     pub mainline_responses: u64,
@@ -159,6 +166,9 @@ pub struct DhtInfo {
     pub mainline_stored: usize,
     pub mainline_external_ip: String,
     pub mainline_announce_port: u16,
+    pub mainline_pending: usize,
+    pub mainline_answered: u64,
+    pub mainline_dropped: u64,
 }
 
 /// One map row in the public-player browser.
@@ -243,6 +253,8 @@ pub struct Dashboard {
     pub config_path: String,
     pub p2p_endpoint: String,
     pub p2p_udp_endpoint: String,
+    /// Non-empty when the host firewall (Linux ufw) drops our P2P ports.
+    pub firewall_warning: String,
     pub web_url: String,
     pub beammp_launcher: String,
     pub beammp_state: String,
@@ -269,6 +281,9 @@ pub struct Dashboard {
     pub bootstrap: BootstrapInfo,
     pub nat: NatReport,
     pub stats: NodeStats,
+    /// We forward `Relay` frames for other players (host, seed, or a
+    /// reachable player volunteering).
+    pub relaying: bool,
     pub upload_radii: Radii,
     pub download_radii: Radii,
     pub upload_bps: u32,
@@ -333,8 +348,9 @@ impl Dashboard {
             escape_json(&self.p2p_endpoint)
         ));
         out.push_str(&format!(
-            "\"p2p_udp_endpoint\":\"{}\",",
-            escape_json(&self.p2p_udp_endpoint)
+            "\"p2p_udp_endpoint\":\"{}\",\"firewall_warning\":\"{}\",",
+            escape_json(&self.p2p_udp_endpoint),
+            escape_json(&self.firewall_warning)
         ));
         out.push_str(&format!("\"web_url\":\"{}\",", escape_json(&self.web_url)));
         out.push_str(&format!(
@@ -389,7 +405,7 @@ impl Dashboard {
         ));
         let dht = &self.dht;
         out.push_str(&format!(
-            "\"dht\":{{\"location_key\":\"{}\",\"announcements\":{},\"locate_messages\":{},\"received\":{},\"forwarded\":{},\"bootstraps\":{},\"duplicates\":{},\"last_announce_age_ms\":{},\"buckets\":{},\"non_empty_buckets\":{},\"contacts\":{},\"findnode_sent\":{},\"findnode_received\":{},\"mainline_nodes\":{},\"mainline_queries\":{},\"mainline_responses\":{},\"mainline_tokens\":{},\"mainline_values\":{},\"mainline_announces\":{},\"mainline_cycles\":{},\"mainline_last_cycle_age_ms\":{},\"mainline_nodes6\":{},\"mainline_timeouts\":{},\"mainline_incoming\":{},\"mainline_stored\":{},\"mainline_external_ip\":\"{}\",\"mainline_announce_port\":{}}},",
+            "\"dht\":{{\"location_key\":\"{}\",\"announcements\":{},\"locate_messages\":{},\"received\":{},\"forwarded\":{},\"bootstraps\":{},\"duplicates\":{},\"expired_keys\":{},\"full_rebuilds\":{},\"partial_rebuilds\":{},\"keepalive_contacts\":{},\"keepalives\":{},\"last_announce_age_ms\":{},\"buckets\":{},\"non_empty_buckets\":{},\"contacts\":{},\"findnode_sent\":{},\"findnode_received\":{},\"connect_sent\":{},\"connect_forwarded\":{},\"connect_answered\":{},\"mainline_nodes\":{},\"mainline_queries\":{},\"mainline_responses\":{},\"mainline_tokens\":{},\"mainline_values\":{},\"mainline_announces\":{},\"mainline_cycles\":{},\"mainline_last_cycle_age_ms\":{},\"mainline_nodes6\":{},\"mainline_timeouts\":{},\"mainline_incoming\":{},\"mainline_stored\":{},\"mainline_external_ip\":\"{}\",\"mainline_announce_port\":{},\"mainline_pending\":{},\"mainline_answered\":{},\"mainline_dropped\":{}}},",
             escape_json(&dht.location_key),
             dht.announcements,
             dht.locate_messages,
@@ -397,12 +413,20 @@ impl Dashboard {
             dht.forwarded,
             dht.bootstraps,
             dht.duplicates,
+            dht.expired_keys,
+            dht.full_rebuilds,
+            dht.partial_rebuilds,
+            dht.keepalive_contacts,
+            dht.keepalives,
             dht.last_announce_age_ms,
             dht.buckets,
             dht.non_empty_buckets,
             dht.contacts,
             dht.findnode_sent,
             dht.findnode_received,
+            dht.connect_sent,
+            dht.connect_forwarded,
+            dht.connect_answered,
             dht.mainline_nodes,
             dht.mainline_queries,
             dht.mainline_responses,
@@ -416,7 +440,10 @@ impl Dashboard {
             dht.mainline_incoming,
             dht.mainline_stored,
             escape_json(&dht.mainline_external_ip),
-            dht.mainline_announce_port
+            dht.mainline_announce_port,
+            dht.mainline_pending,
+            dht.mainline_answered,
+            dht.mainline_dropped
         ));
         out.push_str(&format!("\"maps\":{},", self.maps.to_json()));
         out.push_str("\"relay_hubs\":[");
@@ -448,7 +475,7 @@ impl Dashboard {
         ));
         let stats = &self.stats;
         out.push_str(&format!(
-            "\"stats\":{{\"peers_known\":{},\"active\":{},\"realtime\":{},\"lowfreq\":{},\"gossip\":{},\"candidates\":{},\"relayed\":{},\"fast_paths\":{},\"bytes_sent\":{},\"messages_sent\":{},\"bytes_dropped\":{},\"fast_bytes_sent\":{},\"fast_messages_sent\":{},\"last_utilisation\":{},\"bucket_tokens\":{}}},",
+            "\"stats\":{{\"peers_known\":{},\"active\":{},\"realtime\":{},\"lowfreq\":{},\"gossip\":{},\"candidates\":{},\"relayed\":{},\"fast_paths\":{},\"bytes_sent\":{},\"messages_sent\":{},\"bytes_dropped\":{},\"fast_bytes_sent\":{},\"fast_messages_sent\":{},\"last_utilisation\":{},\"bucket_tokens\":{},\"rel_channels\":{},\"rel_messages_sent\":{},\"rel_messages_received\":{},\"rel_retransmits\":{},\"rel_failures\":{},\"relay_forwarded\":{},\"relaying\":{},\"udp_nat\":\"{}\",\"hard_sprays\":{},\"hard_probes\":{}}},",
             stats.peers_known,
             stats.active,
             stats.realtime,
@@ -463,7 +490,21 @@ impl Dashboard {
             stats.fast_bytes_sent,
             stats.fast_messages_sent,
             num(stats.last_utilisation),
-            num(stats.bucket_tokens)
+            num(stats.bucket_tokens),
+            stats.rel_channels,
+            stats.rel_messages_sent,
+            stats.rel_messages_received,
+            stats.rel_retransmits,
+            stats.rel_failures,
+            stats.relay_forwarded,
+            self.relaying,
+            match stats.udp_nat {
+                1 => "cone",
+                2 => "symmetric",
+                _ => "unknown",
+            },
+            stats.hard_sprays,
+            stats.hard_probes
         ));
         out.push_str(&format!(
             "\"upload_radii\":{{\"realtime\":{},\"lowfreq\":{},\"gossip\":{}}},\"download_radii\":{{\"realtime\":{},\"lowfreq\":{},\"gossip\":{}}},\"upload_bps\":{},\"download_bps\":{},",
@@ -941,27 +982,6 @@ fn handle_client(
                 head_only,
             )
         }
-        ("POST", "/api/dht") => {
-            let Some(enabled) = json_u64(&body, "enabled").map(|value| value != 0) else {
-                return respond(
-                    &mut stream,
-                    "400 Bad Request",
-                    "application/json; charset=utf-8",
-                    br#"{"error":"expected enabled 0/1"}"#,
-                    head_only,
-                );
-            };
-            if let Ok(mut queue) = actions.lock() {
-                queue.push_back(DashboardAction::SetBtDht(enabled));
-            }
-            respond(
-                &mut stream,
-                "202 Accepted",
-                "application/json; charset=utf-8",
-                br#"{"ok":true}"#,
-                head_only,
-            )
-        }
         ("POST", "/api/maps/refresh") => {
             if let Ok(mut queue) = actions.lock() {
                 queue.push_back(DashboardAction::RefreshMaps);
@@ -1239,7 +1259,7 @@ a{color:var(--blue)}
       <span id="mapsMsg" class="sub"></span>
     </div>
     <div class="table-scroll"><table id="maps"></table></div>
-    <small class="muted">Counts are distinct P2P endpoints announcing <code>&lt;map&gt;_public</code> on the public Mainline BitTorrent DHT (BEP 5), scanned every 5 minutes. Announcements can remain visible for about 30 minutes after a player leaves. Enable Mainline DHT under Bootstrap &amp; internet to use this panel.</small>
+    <small class="muted">Counts are distinct P2P endpoints announcing <code>&lt;map&gt;_public</code> on the public Mainline BitTorrent DHT (BEP 5), scanned every 5 minutes. Announcements can remain visible for about 30 minutes after a player leaves. Mainline is always on; it is off only with <code>--no-bt-dht</code> or in private mode.</small>
   </section>
   <section class="panel" id="networkPanel">
     <h2>Network ports</h2>
@@ -1266,8 +1286,9 @@ a{color:var(--blue)}
         <div class="k" style="margin-top:14px">Internet access</div>
         <div class="row"><button id="openBtn" onclick="openInternet()">Make server public</button><span id="hostState" class="muted"></span></div>
         <small class="muted">Makes your P2P endpoint reachable from the internet and asks your router (UPnP/NAT-PMP) to forward the port.</small>
-        <div class="row"><label><input id="btDht" type="checkbox" onchange="applyBtDht()"> Mainline BitTorrent DHT bootstrap</label><span id="btDhtMsg" class="sub"></span></div>
-        <small class="muted">Opt-in WAN discovery through public BEP 5 routers. Enabling restarts the agent.</small>
+        <small class="muted">Players on the same map are found through the public Mainline (BitTorrent) DHT. Addresses found there are only tried, never stored.</small>
+        <div class="row" style="margin-top:10px"><span class="k">Mainline BitTorrent DHT</span><span id="btDhtState" class="muted"></span></div>
+        <small class="muted">Finds other players on this map through the public BEP 5 DHT. Always on; peers found this way are never saved.</small>
         <div id="bootMsg" class="sub"></div>
       </div>
     </div>
@@ -1378,7 +1399,7 @@ function renderMaps(d) {
   const known = rows.some(r => r.players !== null && r.players !== undefined);
   const age = Number(maps.updated_age_ms || 0);
   let note;
-  if (!enabled) note = 'Mainline DHT is off — enable it under Bootstrap & internet to count public players.';
+  if (!enabled) note = 'Mainline DHT is off (started with --no-bt-dht, or private mode), so public players cannot be counted.';
   else if (running) note = 'Scanning the public Mainline DHT…';
   else if (!known) note = 'Waiting for the first public DHT scan…';
   else if (maps.note) note = maps.note;
@@ -1483,20 +1504,6 @@ async function applyRenderAuto() {
     setTimeout(refresh, 400);
   } catch (error) {
     $('autoRenderMsg').textContent = 'Could not apply: ' + error.message;
-  }
-}
-
-async function applyBtDht() {
-  const enabled = $('btDht').checked ? 1 : 0;
-  const msg = $('btDhtMsg');
-  msg.textContent = enabled ? 'Enabling Mainline DHT and restarting…' : 'Disabling Mainline DHT and restarting…';
-  try {
-    const response = await fetch('/api/dht', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled})});
-    if (!response.ok) throw new Error(await response.text());
-    msg.textContent = 'Saved; agent restarting.';
-  } catch (error) {
-    msg.textContent = 'Could not update DHT: ' + error.message;
-    $('btDht').checked = !enabled;
   }
 }
 
@@ -1675,8 +1682,11 @@ function render(d) {
     card('Peers', st.peers_known, `${st.active} active · ${st.candidates} candidates`),
     card('Public players', publicPlayers, maps.enabled ? 'on public map swarms' : 'Mainline DHT off'),
     card('Realtime', st.realtime, `low ${st.lowfreq} · gossip ${st.gossip}`),
-    card('Relayed', st.relayed, 'via seed'),
+    card('Relayed', st.relayed, 'peers reached through a relay'),
+    card('Relaying for others', st.relaying ? `<span class="ok">yes</span>` : 'no', `${Number(st.relay_forwarded || 0)} frames forwarded`),
     card('UDP fast paths', st.fast_paths, `${st.fast_messages_sent} datagrams sent`),
+    card('UDP NAT', esc(st.udp_nat || 'unknown'), st.udp_nat === 'symmetric' ? `birthday punching: ${Number(st.hard_sprays || 0)} sprays` : (st.udp_nat === 'cone' ? `hole punching works · ${Number(st.hard_probes || 0)} probes sent` : 'needs two internet peers to tell')),
+    card('Reliable UDP', Number(st.rel_channels || 0), `${Number(st.rel_messages_sent || 0)} sent · ${Number(st.rel_messages_received || 0)} received · ${Number(st.rel_retransmits || 0)} resent`),
     card('FPS', d.fps ? Number(d.fps).toFixed(1) : '—', d.fps ? (Number(d.fps_age_s)>0 ? `last log ${d.fps_age_s}s ago` : 'live') : 'not detected'),
     card('AI traffic', Number(d.traffic_cars || 0), d.traffic_record_path ? 'recording' : 'not recording'),
     card('Upload target', fmtBytes(d.upload_bps)+'/s', 'one third per radius'),
@@ -1727,7 +1737,9 @@ function render(d) {
     : '<div class="no">No local vehicles yet</div>';
 
   const dht = d.dht || {};
-  $('btDht').checked = !!d.bt_dht;
+  $('btDhtState').innerHTML = d.bt_dht
+    ? `<span class="ok">on</span> · ${esc(dht.mainline_nodes || 0)} nodes, ${esc(dht.mainline_values || 0)} peers found`
+    : '<span class="warn">off</span> (--no-bt-dht or private mode)';
   $('dhtCards').innerHTML = [
     card('Location key', `<code>${esc(dht.location_key || '?')}</code>`, 'base64'),
     card('Announcements', esc(dht.announcements || 0), 'Locate bursts'),
@@ -1735,10 +1747,14 @@ function render(d) {
     card('Received / forwarded', `${esc(dht.received || 0)} / ${esc(dht.forwarded || 0)}`, `${esc(dht.duplicates || 0)} duplicates dropped`),
     card('Bootstrap dials', esc(dht.bootstraps || 0), 'terminal hops'),
     card('Kademlia buckets', `${esc(dht.non_empty_buckets || 0)} / ${esc(dht.buckets || 0)}`, 'non-empty / total'),
-    card('Routing contacts', esc(dht.contacts || 0), 'stored peers'),
+    card('Routing contacts', esc(dht.contacts || 0), `stored peers; ${esc(dht.expired_keys || 0)} stale keys expired`),
+    card('Re-bucketing', `${esc(dht.partial_rebuilds || 0)} / ${esc(dht.full_rebuilds || 0)}`, 'partial / full'),
+    card('DHT contacts kept', esc(dht.keepalive_contacts || 0), `${esc(dht.keepalives || 0)} keep-alive pings`),
     card('FindNode', `${esc(dht.findnode_sent || 0)} / ${esc(dht.findnode_received || 0)}`, 'sent / received'),
+    card('Dial-back requests', `${esc(dht.connect_sent || 0)} / ${esc(dht.connect_answered || 0)}`, `sent / answered, ${esc(dht.connect_forwarded || 0)} passed on`),
     card('Mainline nodes', `${esc(dht.mainline_nodes || 0)} / ${esc(dht.mainline_nodes6 || 0)}`, `IPv4 / IPv6; ${esc(dht.mainline_queries || 0)} queries / ${esc(dht.mainline_responses || 0)} replies / ${esc(dht.mainline_timeouts || 0)} timeouts`),
     card('Mainline values', esc(dht.mainline_values || 0), `${esc(dht.mainline_tokens || 0)} tokens`),
+    card('Mainline dials', `${esc(dht.mainline_answered || 0)} / ${esc(dht.mainline_dropped || 0)}`, `answered / gave up; ${esc(dht.mainline_pending || 0)} pending`),
     card('Mainline announces', esc(dht.mainline_announces || 0), `port ${esc(dht.mainline_announce_port || 0)}; ${esc(dht.mainline_cycles || 0)} cycles`),
     card('Mainline serving', esc(dht.mainline_incoming || 0), `queries answered; ${esc(dht.mainline_stored || 0)} peers stored`),
     card('Mainline external IP', esc(dht.mainline_external_ip || '?'), 'as DHT nodes see us'),
@@ -1769,6 +1785,7 @@ function render(d) {
     ['TCP mapping', nat.tcp_external_port ? `<span class="ok">port ${nat.tcp_external_port}</span>` : '<span class="no">none</span>'],
     ['UDP mapping', nat.udp_external_port ? `<span class="ok">port ${nat.udp_external_port}</span>` : '<span class="no">none</span>'],
     ['Detail', nat.detail || ''],
+    ['Firewall', d.firewall_warning ? `<span class="warn">${esc(d.firewall_warning)}</span>` : '<span class="ok">no blocking rule detected</span>'],
     ['Web UI', d.web_url],
   ].map(([k,v]) => `<div><span style="color:var(--dim)">${esc(k)}:</span> ${v}</div>`).join('');
 

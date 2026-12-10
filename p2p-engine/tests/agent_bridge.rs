@@ -27,23 +27,42 @@ impl Drop for AgentProc {
 }
 
 fn spawn_agent(name: &str, extra: &[&str]) -> AgentProc {
+    spawn_agent_on(name, Some("/levels/gridmap_v2/info.json"), extra)
+}
+
+/// A game port where both TCP and UDP can bind. The agent binds UDP on the
+/// TCP port number; with `--port 0` Windows may hand out a TCP port inside a
+/// UDP-excluded range (Hyper-V/WSL reservations), failing with os error 10013.
+fn free_game_port() -> u16 {
+    for _ in 0..50 {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("probe tcp");
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    0
+}
+
+/// `map: None` starts like a real launch: no map until the game reports one.
+fn spawn_agent_on(name: &str, map: Option<&str>, extra: &[&str]) -> AgentProc {
+    let game_port = free_game_port().to_string();
     let mut args = vec![
         "--name",
         name,
         "--key",
         "bridge-test",
         "--port",
-        "0",
+        game_port.as_str(),
         "--p2p-port",
         "0",
         "--p2p-udp-port",
         "0",
         "--public-endpoint",
         "127.0.0.1:0",
-        "--map",
-        "/levels/gridmap_v2/info.json",
         "--no-port-forward",
         "--no-peer-cache",
+        "--no-bt-dht",
         "--no-config",
         "--no-web",
         "--no-band-adaptation",
@@ -51,6 +70,10 @@ fn spawn_agent(name: &str, extra: &[&str]) -> AgentProc {
         "--max-render-cars",
         "0",
     ];
+    if let Some(map) = map {
+        args.push("--map");
+        args.push(map);
+    }
     args.extend_from_slice(extra);
     if std::env::var("AGENT_LOG").is_ok() {
         args.push("--verbose");
@@ -204,8 +227,10 @@ impl MockLauncher {
         let magic = u[1..].to_vec();
         let map = read_frame_blocking(&mut tcp).expect("map packet");
         assert_eq!(map[0], b'M');
+        // An agent started without --map (as real launches are) has no map
+        // yet and sends a bare "M"; the game reports it later with BMMap.
         assert!(
-            map[1..].starts_with(b"/levels/"),
+            map.len() == 1 || map[1..].starts_with(b"/levels/"),
             "expected a BeamNG level path, got {:?}",
             String::from_utf8_lossy(&map)
         );
@@ -687,6 +712,9 @@ fn chat_delete_and_leave_reach_remote_players() {
         "chat was not relayed to Bob"
     );
 
+    // The agent deliberately ignores a delete that arrives within 2 s of a
+    // spawn/snapshot to avoid racing a replay. Wait past that grace period.
+    thread::sleep(Duration::from_millis(2_500));
     alice.send_text("Od:0-111");
     let delete_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < delete_deadline {
@@ -1163,4 +1191,91 @@ fn dashboard_reports_live_per_band_usage() {
         "per-band usage should become non-zero while peers exchange updates: {status}"
     );
     drop(join);
+}
+
+#[test]
+fn first_map_of_a_run_joins_that_maps_swarm() {
+    const ITALY: &str = "/levels/italy/info.json";
+    // Alice starts like a real launch: no map, so swarm `map_bridge-test`.
+    // Carol is already on Italy (`italy_bridge-test`) and seeds from Alice.
+    // They can only meet if Alice swaps swarms on her *first* BMMap.
+    let host = spawn_agent_on("Alice", None, &["--host"]);
+    let carol_proc = spawn_agent_on("Carol", Some(ITALY), &["--seed", &host.p2p_endpoint]);
+
+    let mut alice = MockLauncher::join(host.game_port);
+    alice.send_text(&format!("BMMap:{ITALY}"));
+    thread::sleep(Duration::from_millis(500));
+    alice.spawn_vehicle(host.game_port, 111, [0.0, 0.0, 0.0]);
+    let mut carol = MockLauncher::join(carol_proc.game_port);
+    carol.send_text(&format!("BMMap:{ITALY}"));
+    carol.spawn_vehicle(carol_proc.game_port, 333, [20.0, 0.0, 0.0]);
+
+    let mut alice_frames = Vec::new();
+    let mut carol_frames = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        alice.ping();
+        carol.ping();
+        alice.send_position(host.game_port, 111, [0.0, 0.0, 0.0]);
+        carol.send_position(carol_proc.game_port, 333, [20.0, 0.0, 0.0]);
+        alice.drain(&mut alice_frames, Duration::from_millis(150));
+        carol.drain(&mut carol_frames, Duration::from_millis(150));
+        if contains(&alice_frames, "Os:USER:Carol:") && contains(&carol_frames, "Os:USER:Alice:") {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "Alice (first map Italy) and Carol (Italy) never met.\nAlice last: {:?}\nCarol last: {:?}",
+        alice_frames.iter().rev().take(6).map(|f| String::from_utf8_lossy(f).to_string()).collect::<Vec<_>>(),
+        carol_frames.iter().rev().take(6).map(|f| String::from_utf8_lossy(f).to_string()).collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn car_spawned_before_first_map_report_is_reannounced() {
+    const ITALY: &str = "/levels/italy/info.json";
+    // Real join order: the level loads, BeamNG spawns the player's car (Os)
+    // and only up to 2 s later BeamMMONative reports BMMap. The map swap
+    // clears local_spawns, leaving Alice with positions but no Os, so Carol
+    // could track her but never render her until Alice spawned a new car.
+    // The agent must ask the game to re-announce (`Oa:`) and accept the answer.
+    let host = spawn_agent_on("Alice", None, &["--host"]);
+    let carol_proc = spawn_agent_on("Carol", Some(ITALY), &["--seed", &host.p2p_endpoint]);
+
+    let mut alice = MockLauncher::join(host.game_port);
+    alice.spawn_vehicle(host.game_port, 111, [0.0, 0.0, 0.0]);
+    thread::sleep(Duration::from_millis(300));
+    alice.send_text(&format!("BMMap:{ITALY}"));
+    let mut carol = MockLauncher::join(carol_proc.game_port);
+    carol.send_text(&format!("BMMap:{ITALY}"));
+    carol.spawn_vehicle(carol_proc.game_port, 333, [20.0, 0.0, 0.0]);
+
+    let mut alice_frames = Vec::new();
+    let mut carol_frames = Vec::new();
+    let mut answered = false;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        alice.ping();
+        carol.ping();
+        alice.send_position(host.game_port, 111, [0.0, 0.0, 0.0]);
+        carol.send_position(carol_proc.game_port, 333, [20.0, 0.0, 0.0]);
+        alice.drain(&mut alice_frames, Duration::from_millis(150));
+        carol.drain(&mut carol_frames, Duration::from_millis(150));
+        if !answered && alice_frames.iter().any(|f| f.starts_with(b"Oa:")) {
+            // What MPVehicleGE.resendLocalVehicles does: re-send the same Os.
+            answered = true;
+            alice.spawn_vehicle(host.game_port, 111, [0.0, 0.0, 0.0]);
+        }
+        if contains(&carol_frames, "Os:USER:Alice:") {
+            assert!(answered, "Carol rendered Alice without a re-announce");
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "Carol never received Alice's car (re-announce requested: {answered}).\nAlice last: {:?}\nCarol last: {:?}",
+        alice_frames.iter().rev().take(6).map(|f| String::from_utf8_lossy(f).to_string()).collect::<Vec<_>>(),
+        carol_frames.iter().rev().take(6).map(|f| String::from_utf8_lossy(f).to_string()).collect::<Vec<_>>(),
+    );
 }

@@ -58,6 +58,7 @@ pub mod mainline;
 pub mod math;
 pub mod node;
 pub mod protocol;
+pub mod rudp;
 pub mod transport;
 
 pub use identity::{session_id, PeerId};
@@ -69,6 +70,6 @@ pub use math::Vec3;
 pub use node::{Node, NodeConfig, NodeEvent, NodeStats};
 pub use protocol::{Body, Envelope, PeerDescriptor};
 pub use transport::{
-    Endpoint, InMemoryNetwork, Inbound, MemTransport, TcpTransport, Transport, TransportError,
-    UdpTransport,
+    split_tag, Endpoint, InMemoryNetwork, Inbound, MemTransport, SimNat, SimUdpTransport,
+    TcpTransport, Transport, TransportError, UdpSim, UdpTransport,
 };

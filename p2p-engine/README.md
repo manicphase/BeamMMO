@@ -129,6 +129,34 @@ the BeamMP Launcher or the installed desktop entry.
   to map the P2P TCP and UDP ports, and uses STUN to discover the external
   address. Mappings are renewed in the background. Manual `--public-endpoint`
   still works and is never overwritten.
+* **One open TCP port per pair is enough.** A peer that cannot accept TCP
+  dials out, and both directions use that socket. When only the open side
+  learns of the other (gossip, a FindNode result or the end of a Locate), its
+  dials fail. It then sends a `Connect` request through the peer that
+  introduced the target, following Locate hops back if needed. The NATed peer
+  dials the requester. With a manual port forward (no UPnP/NAT-PMP mapping),
+  the first inbound connection from a public address makes the agent
+  advertise `<external ip>:<p2p port>` instead of its LAN address.
+* **Two NATed players.** When neither side can accept TCP:
+  * *Volunteer relays.* Any player whose TCP port is reachable from the
+    internet advertises itself as a relay (`--no-volunteer-relay` opts out).
+    A NATed pair relays through the player that introduced them, else the
+    seed, else any connected volunteer.
+  * *Reliable UDP.* The pair hole-punches a UDP path. Punch + Hello go
+    straight to each other's UDP endpoint, and a `Connect` request makes both
+    sides punch at once. Reliable traffic for peers with no direct TCP then
+    uses an ordered, acknowledged, fragmenting channel over that path
+    (`src/rudp.rs`). This also moves relayed pairs off the relay once
+    punched.
+  * *Mainline UDP announce.* The UDP port is also announced in the Mainline
+    DHT under a second infohash, so two NATed players can meet with no
+    third party.
+  * *Symmetric NAT.* The agent detects its NAT type from how different peers
+    see its UDP socket, and advertises it. When one side is symmetric, that
+    side keeps 256 extra sockets sending to the other. The cone side probes
+    random ports on its IP until one hits ("birthday" punching, ~99.7% within
+    1500 probes). Two symmetric NATs cannot punch and still need a relay
+    (any reachable volunteer).
 * **Remembered peers.** The agent writes recently seen peers (including the
   seed) to a per-session cache and loads them on the next run. A player who
   restarts can find the swarm even if the seed is temporarily unavailable or
@@ -464,8 +492,7 @@ with `POST /api/admin/revoke {"name":"alice"}`.
 | `--web-bind <ADDR>` | `127.0.0.1` | Dashboard bind address. |
 | `--no-web` | off | Disable the dashboard. |
 | `--host` | off | Act as bootstrap seed and relay for others (and play locally). |
-| `--bt-dht` | off | Opt-in Mainline BitTorrent DHT (BEP 5/32) discovery: announces the public P2P TCP port under the session infohash, acts as a full DHT node, and powers the dashboard's public map player counts. |
-| `--no-bt-dht` | off | Disable Mainline DHT discovery. |
+| `--no-bt-dht` | off | Disable Mainline BitTorrent DHT (BEP 5/32) discovery, for tests/offline use. Mainline is otherwise always on (except in private mode): the agent announces its public P2P TCP port under the session infohash, acts as a full DHT node, and dials the addresses it finds a few times without storing them. `--bt-dht` is still accepted and does nothing. |
 | `--seed-only`, `--no-game` | off | Headless public seed/relay; binds no game port. Implies `--host`. |
 | `--private`, `--hide-ip` | off | Relay every peer frame via the seed, advertise no endpoint (requires `--seed`). |
 | `--hub-token <TOKEN>` | env `BEAM_HUB_TOKEN` | Private-proxy account token. Prefer the env var so it is not in `ps`. |
@@ -502,17 +529,11 @@ The dashboard at `http://127.0.0.1:8420/` refreshes once a second and shows:
   * a **Make server public** action with explicit LAN/public/private state;
 * a **DHT location routing** panel with the local key and Locate/bootstrap
   counters, plus per-peer keys;
-* a **Maps & public players** browser listing the built-in maps with the number
-  of peers announcing `<map>_public` in the public Mainline DHT (requires
-  `--bt-dht`; counts are approximate and include announcements from the last
-  ~30 minutes);
 * recent events (launcher, relay, promotion/demotion, fast paths, NAT, cache,
   bootstrap additions, public-mapping requests and DHT announcements/Locate
   hops).
 
-The same data is available as JSON at `/api/status`; `/api/maps` returns just
-the map census and `POST /api/maps/refresh` starts a new scan. `/healthz`
-returns `ok`.
+The same data is available as JSON at `/api/status`; `/healthz` returns `ok`.
 The dashboard's bootstrap actions are plain local HTTP endpoints:
 
 ```bash

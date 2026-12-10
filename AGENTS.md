@@ -35,6 +35,10 @@ joiners”) unless `git fetch` shows a newer `standalone` commit.
 - **Host snapshot can omit its own car:** if the host's local car is classified
   into `traffic_vids` (duplicate/AI spawn), `build_snapshot` sends
   `spawns: []`, so late joiners only get positions and cannot render it.
+- **Sender has positions but no Os (2026-12-09, fixed in source):** a car spawned
+  before the first `BMMap` lost its `Os` in the map swap, and
+  `resendLocalVehicles` always sent 0. The agent now asks the game with `Oa:`. See
+  `notes/2026-12-09-join-missing-os-reannounce.md`; it still needs an in-game check.
 
 ## Testing
 

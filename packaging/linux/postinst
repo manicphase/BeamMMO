@@ -1,0 +1,35 @@
+#!/bin/sh
+# Allow BeamMMO's P2P port ranges through ufw. UPnP/NAT-PMP only opens the
+# router; with ufw's default DROP policy the mapped ports would still be
+# unreachable. The agent always binds inside these ranges and reads
+# /etc/beammo/ufw-allowed to know the rules exist (no warning on the dashboard).
+set -e
+MARKER=/etc/beammo/ufw-allowed
+
+allow() {
+  # $1 = ufw rule, $2 = marker line. Remember whether we added the rule, so
+  # removing the package never deletes a rule the user created.
+  out=$(ufw allow "$1" comment 'BeamMMO P2P' 2>&1) || return 1
+  case "$out" in
+    *"Skipping"*) echo "$2" ;;
+    *) echo "$2 added" ;;
+  esac
+}
+
+if [ "$1" = "configure" ] && command -v ufw >/dev/null 2>&1; then
+  if tcp=$(allow 41200:41299/tcp "tcp 41200 41299") \
+     && udp=$(allow 59000:59099/udp "udp 59000 59099"); then
+    mkdir -p /etc/beammo
+    # Keep "added" from an earlier install of this package.
+    if [ -f "$MARKER" ]; then
+      grep -q "^tcp .* added" "$MARKER" && tcp="tcp 41200 41299 added"
+      grep -q "^udp .* added" "$MARKER" && udp="udp 59000 59099 added"
+    fi
+    printf '%s\n%s\n' "$tcp" "$udp" > "$MARKER"
+    chmod 644 "$MARKER"
+  else
+    echo "beammo: could not add ufw rules. Run:" >&2
+    echo "  sudo ufw allow 41200:41299/tcp && sudo ufw allow 59000:59099/udp" >&2
+  fi
+fi
+exit 0

@@ -1,4 +1,4 @@
-BeamMMO v0.0.6_standalone
+BeamMMO v0.3.0_standalone
 ==============
 
 BeamMMO runs BeamNG.drive through a peer-to-peer swarm. The installer contains
@@ -12,28 +12,30 @@ Requirements
 - Same BeamNG version and map as the other players.
 - No separate BeamMP installation is required; the launcher is included.
 
-Quick start (host)
-------------------
+Quick start
+-----------
 1. Launch BeamMMO from the Start Menu (Windows) or the Beammo app (Linux).
-2. Leave the seed prompt blank and press Enter to host.
-3. The dashboard opens automatically. It shows the seed and key to share.
-4. Use the dashboard's Launch BeamNG button. BeamNG opens with the native
-   BeamMMO client installed; open the Apps menu and add the BeamMMO panel.
-5. In BeamMP choose Direct Connect and enter: 127.0.0.1:30814
-6. Spawn a vehicle. The dashboard's local vehicle count should be 1.
+2. Leave the seed prompt blank and press Enter. The agent joins the public
+   swarm for its map and relays for other players when it can.
+3. The dashboard opens automatically. It shows the session key and the
+   optional bootstrap address.
+4. Use the dashboard's Launch BeamNG button (or start BeamNG from Steam).
+   BeamNG opens with the native BeamMMO client installed; open the Apps menu
+   and add the BeamMMO panel.
+5. Load a map in Freeroam (BeamNG.earth also works). The native client
+   connects automatically; no Direct Connect step is needed.
+6. Spawn a vehicle. The dashboard's local vehicle count should be 1, and
+   other players on the same map appear in the game.
 
-Quick start (join)
-------------------
-1. Launch BeamMMO.
-2. Enter the host's seed, e.g. 203.0.113.10:41255, and press Enter.
-3. Use the dashboard's Launch BeamNG button.
-4. Direct Connect to 127.0.0.1:30814.
-5. Spawn a vehicle.
+Each map is its own public session (`<map>_public`, for example `italy_public`).
+The map comes from the game; load another level in BeamNG to switch. Everyone
+on the same map and key finds each other automatically through the Mainline
+DHT, then connects directly or through a reachable player.
 
-The default public lobby is Italy, key "italy". Use the dashboard's
-"Public session by level" picker to switch levels. Public sessions use the
-level's own name as their key. Tick "Use a different key for a private
-session" for a custom, private-by-key session.
+If Mainline DHT is blocked on your network, you can instead paste a friend's
+bootstrap address at the seed prompt, or in the dashboard's Bootstrap &
+internet panel. Set a different server key in the dashboard's Session and
+server key panel to play only with friends on that key.
 
 Player name
 -----------
@@ -65,9 +67,14 @@ the saved values.
 
 Ports / firewall
 ----------------
-Guests do not need any port forwarding. They connect out to the host.
-Hosts should allow TCP 41255 and UDP 59076, or let UPnP map them:
-  Linux (UFW): sudo ufw allow 41255/tcp; sudo ufw allow 59076/udp
+BeamMMO uses TCP 41255 and UDP 59076. If one is busy, or the router has it
+mapped to another machine, the agent picks the next free port in
+TCP 41200-41299 / UDP 59000-59099. Only one player of a pair needs a
+reachable port; the agent asks the router (UPnP/NAT-PMP) to map it.
+  Linux: the .deb allows both ranges in ufw (and removes them again on
+    uninstall). Without the package:
+      sudo ufw allow 41200:41299/tcp && sudo ufw allow 59000:59099/udp
+    The dashboard (Router / NAT) warns when ufw would drop the ports.
   Windows: allow BeamMMO on Private networks when prompted.
 If UPnP is unavailable, forward TCP 41255 and UDP 59076 to the host machine.
 The game port 30814 is local only.

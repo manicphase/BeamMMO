@@ -15,13 +15,30 @@ pub const K: usize = 8;
 pub const ALPHA: usize = 3;
 pub const MAX_LOOKUP_QUERIES: usize = 32;
 
+/// Routing table over moving keys.
+///
+/// Keys move with the cars, so both our own key and peers' keys change all the
+/// time. Every contact is kept in `keys`; `members[i]` holds every contact
+/// whose highest differing bit from our key is `i`, without a cap.
+/// `buckets[i]` is the K-capped view: the K most recently seen members (ties
+/// by id). Updates only touch the buckets they can affect:
+///
+/// * a peer key change moves one contact between two buckets;
+/// * our own key changing only in bits `<= h` can only move contacts in
+///   buckets `0..=h`, because higher bits of every distance are unchanged.
 #[derive(Clone, Debug, Default)]
 pub struct RoutingTable {
     local: Option<u64>,
-    /// bucket index 0 .. KEY_BITS-1; index 63 is the farthest half of key space.
+    /// K-capped view; index 63 is the farthest half of key space.
     buckets: Vec<Vec<PeerId>>,
+    /// Every contact per bucket index, uncapped.
+    members: Vec<Vec<PeerId>>,
+    /// Contacts whose key equals ours (distance 0): in no bucket.
+    same_cell: Vec<PeerId>,
     keys: HashMap<PeerId, u64>,
     seen: HashMap<PeerId, u64>,
+    full_rebuilds: u64,
+    partial_rebuilds: u64,
 }
 
 impl RoutingTable {
@@ -29,8 +46,12 @@ impl RoutingTable {
         Self {
             local: None,
             buckets: vec![Vec::new(); KEY_BITS as usize],
+            members: vec![Vec::new(); KEY_BITS as usize],
+            same_cell: Vec::new(),
             keys: HashMap::new(),
             seen: HashMap::new(),
+            full_rebuilds: 0,
+            partial_rebuilds: 0,
         }
     }
 
@@ -38,72 +59,154 @@ impl RoutingTable {
         self.local
     }
 
+    /// Move our own key. No-op when unchanged; otherwise re-buckets only the
+    /// buckets at or below the highest changed bit.
     pub fn set_local(&mut self, key: u64) {
-        self.local = Some(key & KEY_MASK);
-        self.rebuild();
+        let key = key & KEY_MASK;
+        match self.local {
+            Some(old) if old == key => {}
+            Some(old) => {
+                let high = (old ^ key).ilog2() as usize;
+                self.local = Some(key);
+                let mut moved: Vec<PeerId> = std::mem::take(&mut self.same_cell);
+                for index in 0..=high {
+                    moved.append(&mut self.members[index]);
+                }
+                for id in moved {
+                    self.place(id);
+                }
+                for index in 0..=high {
+                    self.refill(index);
+                }
+                self.partial_rebuilds += 1;
+            }
+            None => {
+                self.local = Some(key);
+                self.rebuild();
+            }
+        }
     }
 
     pub fn upsert(&mut self, id: PeerId, key: u64, now: u64) {
         let key = key & KEY_MASK;
-        if self.local == Some(key) {
-            return;
-        }
-        if self.keys.get(&id) == Some(&key) {
-            self.seen.insert(id, now);
-            return;
-        }
-        self.remove(id);
-        self.keys.insert(id, key);
-        self.seen.insert(id, now);
-        self.rebuild();
-    }
-
-    pub fn remove(&mut self, id: PeerId) {
-        self.keys.remove(&id);
-        self.seen.remove(&id);
-        self.rebuild();
-    }
-
-    fn rebuild(&mut self) {
-        for bucket in &mut self.buckets {
-            bucket.clear();
-        }
-        let Some(local) = self.local else {
-            return;
-        };
-        for (id, key) in &self.keys {
-            if let Some(index) = bucket_index(local, *key) {
-                let bucket = &mut self.buckets[index];
-                if bucket.len() < K {
-                    bucket.push(*id);
-                } else if let Some(slot) = bucket
-                    .iter()
-                    .min_by_key(|p| self.seen.get(p).copied().unwrap_or(0))
-                    .copied()
-                {
-                    let old_seen = self.seen.get(&slot).copied().unwrap_or(0);
-                    let new_seen = self.seen.get(id).copied().unwrap_or(0);
-                    if new_seen > old_seen {
-                        if let Some(pos) = bucket.iter().position(|p| *p == slot) {
-                            bucket[pos] = *id;
-                        }
+        let seen = self.seen.entry(id).or_insert(0);
+        *seen = (*seen).max(now);
+        match self.keys.get(&id).copied() {
+            Some(old) if old == key => {
+                // Recency may change who is in a full bucket.
+                if let Some(index) = self.index_of(key) {
+                    if self.members[index].len() > K {
+                        self.refill(index);
                     }
+                }
+            }
+            Some(old) => {
+                let old_index = self.unplace(id, old);
+                self.keys.insert(id, key);
+                let new_index = self.place(id);
+                for index in [old_index, new_index].into_iter().flatten() {
+                    self.refill(index);
+                }
+            }
+            None => {
+                self.keys.insert(id, key);
+                if let Some(index) = self.place(id) {
+                    self.refill(index);
                 }
             }
         }
     }
 
+    pub fn remove(&mut self, id: PeerId) {
+        self.seen.remove(&id);
+        if let Some(old) = self.keys.remove(&id) {
+            if let Some(index) = self.unplace(id, old) {
+                self.refill(index);
+            }
+        }
+    }
+
+    pub fn key_of(&self, id: &PeerId) -> Option<u64> {
+        self.keys.get(id).copied()
+    }
+
+    fn index_of(&self, key: u64) -> Option<usize> {
+        bucket_index(self.local?, key)
+    }
+
+    /// Add `id` (already in `keys`) to the member list for its bucket.
+    fn place(&mut self, id: PeerId) -> Option<usize> {
+        let key = *self.keys.get(&id)?;
+        match self.index_of(key) {
+            Some(index) => {
+                self.members[index].push(id);
+                Some(index)
+            }
+            None => {
+                if self.local.is_some() {
+                    self.same_cell.push(id);
+                }
+                None
+            }
+        }
+    }
+
+    /// Take `id` (stored under `key`) out of its member list.
+    fn unplace(&mut self, id: PeerId, key: u64) -> Option<usize> {
+        match self.index_of(key) {
+            Some(index) => {
+                self.members[index].retain(|p| *p != id);
+                Some(index)
+            }
+            None => {
+                self.same_cell.retain(|p| *p != id);
+                None
+            }
+        }
+    }
+
+    /// Recompute the K-capped view of one bucket: most recently seen first.
+    fn refill(&mut self, index: usize) {
+        let mut chosen = self.members[index].clone();
+        chosen.sort_by(|a, b| {
+            let sa = self.seen.get(a).copied().unwrap_or(0);
+            let sb = self.seen.get(b).copied().unwrap_or(0);
+            sb.cmp(&sa).then(a.cmp(b))
+        });
+        chosen.truncate(K);
+        self.buckets[index] = chosen;
+    }
+
+    /// Full rebuild from `keys`. Only used when our key is first set; kept
+    /// public for tests that compare against the incremental path.
+    pub fn rebuild(&mut self) {
+        for index in 0..KEY_BITS as usize {
+            self.members[index].clear();
+            self.buckets[index].clear();
+        }
+        self.same_cell.clear();
+        let ids: Vec<PeerId> = self.keys.keys().copied().collect();
+        for id in ids {
+            self.place(id);
+        }
+        for index in 0..KEY_BITS as usize {
+            self.refill(index);
+        }
+        self.full_rebuilds += 1;
+    }
+
     /// IDs in the buckets that can contain contacts near `target`, ordered by
     /// XOR distance. The caller must still validate that peers are connected.
     pub fn closest(&self, target: u64, count: usize) -> Vec<(PeerId, u64)> {
-        let Some(local) = self.local else {
+        if self.local.is_none() {
             return Vec::new();
-        };
+        }
         let target = target & KEY_MASK;
         let mut out: Vec<(u64, PeerId, u64)> = self
             .buckets
             .iter()
             .flatten()
+            .chain(self.same_cell.iter())
             .filter_map(|id| {
                 let key = *self.keys.get(id)?;
                 if *id == local_id_placeholder() {
@@ -112,7 +215,7 @@ impl RoutingTable {
                 Some(((key ^ target), *id, key))
             })
             .collect();
-        out.sort_by_key(|(distance, _, _)| *distance);
+        out.sort_by_key(|(distance, id, _)| (*distance, *id));
         out.truncate(count);
         out.into_iter().map(|(_, id, key)| (id, key)).collect()
     }
@@ -134,6 +237,43 @@ impl RoutingTable {
             .iter()
             .filter(|bucket| !bucket.is_empty())
             .count()
+    }
+
+    /// Most recently seen contact of each non-empty bucket: one contact per
+    /// distance range, which keeps routing possible across the key space.
+    pub fn bucket_heads(&self) -> Vec<PeerId> {
+        self.buckets
+            .iter()
+            .filter_map(|bucket| bucket.first().copied())
+            .collect()
+    }
+
+    /// `(full, partial)` rebuild counts, for the dashboard and tests.
+    pub fn rebuild_counts(&self) -> (u64, u64) {
+        (self.full_rebuilds, self.partial_rebuilds)
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> (Vec<Vec<PeerId>>, Vec<PeerId>) {
+        let mut members: Vec<Vec<PeerId>> = self.members.clone();
+        for m in &mut members {
+            m.sort();
+        }
+        let mut same = self.same_cell.clone();
+        same.sort();
+        // Capped view per bucket (sorted) followed by the uncapped members.
+        let buckets = self
+            .buckets
+            .iter()
+            .zip(members)
+            .map(|(b, m)| {
+                let mut b = b.clone();
+                b.sort();
+                b.extend(m);
+                b
+            })
+            .collect();
+        (buckets, same)
     }
 }
 
@@ -202,14 +342,14 @@ pub fn corner_neighbour_keys(key: u64, level: u32) -> Vec<u64> {
 }
 
 /// Side of one map-local base cell (`location_key_from_local`), metres.
-pub const LOCAL_CELL_M: f64 = 10.0;
+pub const LOCAL_CELL_M: f64 = 0.01;
 /// Metres per degree on a 6371 km sphere.
 const M_PER_DEG: f64 = 111_195.0;
 
 /// Size in metres `(x, y)` of one base cell at `key`. Earth keys split 360°
 /// of longitude and 180° of latitude into 2^32 steps each: about
 /// 9.3 mm × cos(lat) by 4.7 mm, so they are not square. Map-local keys use
-/// fixed 10 m cells.
+/// fixed 1 cm cells.
 pub fn base_cell_m(key: u64, earth: bool) -> (f64, f64) {
     if !earth {
         return (LOCAL_CELL_M, LOCAL_CELL_M);
@@ -222,8 +362,10 @@ pub fn base_cell_m(key: u64, earth: bool) -> (f64, f64) {
     (x_m, y_m)
 }
 
-/// How many distinct players the neighbour search tries to cover.
-pub const NEIGHBOUR_TARGET: usize = 8;
+/// Minimum number of distinct players the neighbour search tries to cover.
+/// The agent uses `max(max cars to render, MIN_NEIGHBOUR_TARGET)`, so the
+/// search reaches at least as many players as it may render.
+pub const MIN_NEIGHBOUR_TARGET: usize = 8;
 
 /// Search scale by population, not distance: the smallest level whose search
 /// area (our level-`level` cell plus its three [`corner_neighbour_keys`]
@@ -283,6 +425,76 @@ mod tests {
     }
 
     #[test]
+    fn incremental_updates_match_a_full_rebuild() {
+        // Pseudo-random walk: peers and we move; compare with a fresh rebuild.
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut t = RoutingTable::new();
+        t.set_local(next());
+        let mut keys: Vec<u64> = (0..60).map(|_| next()).collect();
+        // Cluster some peers so low buckets overflow K.
+        for k in keys.iter_mut().take(30) {
+            *k = (*k & 0xff) | 0xabcd_0000_0000_0000;
+        }
+        for (n, k) in keys.iter().enumerate() {
+            t.upsert(id(n as u8), *k, n as u64);
+        }
+        for step in 0..500u64 {
+            match next() % 4 {
+                0 => {
+                    // We move a little (low bits) or a lot.
+                    let local = t.local_key().unwrap();
+                    let bits = if next() % 5 == 0 { 64 } else { 8 };
+                    let delta = next() & (u64::MAX >> (64 - bits));
+                    t.set_local(local ^ delta);
+                }
+                1 => {
+                    let n = (next() % 60) as usize;
+                    keys[n] ^= next() & 0xffff;
+                    t.upsert(id(n as u8), keys[n], 1000 + step);
+                }
+                2 => {
+                    let n = (next() % 60) as u8;
+                    t.upsert(id(n), keys[n as usize], 1000 + step);
+                }
+                _ => {
+                    // Sometimes land exactly on our own key.
+                    let n = (next() % 60) as usize;
+                    keys[n] = t.local_key().unwrap();
+                    t.upsert(id(n as u8), keys[n], 1000 + step);
+                }
+            }
+            let mut full = t.clone();
+            full.rebuild();
+            // Membership must match; order inside a bucket is irrelevant.
+            assert_eq!(t.snapshot(), full.snapshot(), "step {step}");
+        }
+        let (full, partial) = t.rebuild_counts();
+        assert_eq!(full, 1, "only the first set_local rebuilds everything");
+        assert!(partial > 50);
+        // Unchanged key: no work.
+        let local = t.local_key().unwrap();
+        t.set_local(local);
+        assert_eq!(t.rebuild_counts().1, partial);
+    }
+
+    #[test]
+    fn peer_on_our_own_key_is_kept() {
+        let mut t = RoutingTable::new();
+        t.set_local(5);
+        t.upsert(id(1), 5, 1);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.closest(5, 1)[0].0, id(1));
+        t.set_local(6);
+        assert_eq!(t.non_empty_buckets(), 1);
+    }
+
+    #[test]
     fn keys_round_trip() {
         for (x, y) in [(0, 0), (1, 2), (u32::MAX, 7), (0x8000_0000, 0x7fff_ffff)] {
             assert_eq!(split_key(join_key(x, y)), (x, y));
@@ -316,7 +528,7 @@ mod tests {
 
     #[test]
     fn base_cells_are_about_a_centimetre_on_earth() {
-        assert_eq!(base_cell_m(0, false), (10.0, 10.0));
+        assert_eq!(base_cell_m(0, false), (0.01, 0.01));
         let n = 4_294_967_296.0f64;
         let at = |lat: f64, lon: f64| {
             let x = ((lon + 180.0) / 360.0 * n) as u32;
@@ -339,16 +551,21 @@ mod tests {
         // distance is huge, but the west neighbour cell covers them at level 2.
         let near: Vec<u64> = (0..8).map(|i| join_key(base - 3, base + (i % 2))).collect();
         assert!(near.iter().all(|k| k ^ me > 1 << 62));
-        assert_eq!(neighbour_level(me, &near, NEIGHBOUR_TARGET), 2);
+        assert_eq!(neighbour_level(me, &near, MIN_NEIGHBOUR_TARGET), 2);
         // Seven nearby is not enough; the eighth is ~1000 cells away.
         let mut sparse: Vec<u64> = near[..7].to_vec();
         sparse.push(join_key(base + 1000, base));
-        let level = neighbour_level(me, &sparse, NEIGHBOUR_TARGET);
+        let level = neighbour_level(me, &sparse, MIN_NEIGHBOUR_TARGET);
         assert_eq!(level, 10, "2^10 = 1024 cells reaches the eighth player");
         // Crowd on our own spot: the smallest level is enough.
-        assert_eq!(neighbour_level(me, &[me; 8], NEIGHBOUR_TARGET), 1);
+        assert_eq!(neighbour_level(me, &[me; 8], MIN_NEIGHBOUR_TARGET), 1);
+        // A higher render cap raises the target: 8 nearby no longer suffice.
+        assert_eq!(neighbour_level(me, &near, 9), 31);
+        let mut more = near.clone();
+        more.push(join_key(base + 1000, base));
+        assert_eq!(neighbour_level(me, &more, 9), 10);
         // Fewer than eight players known at all: widest search.
-        assert_eq!(neighbour_level(me, &near[..3], NEIGHBOUR_TARGET), 31);
+        assert_eq!(neighbour_level(me, &near[..3], MIN_NEIGHBOUR_TARGET), 31);
     }
 
     #[test]

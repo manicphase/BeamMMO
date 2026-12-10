@@ -9,7 +9,7 @@ Observed mismatch:
 ```text
 web:  54.8 m to Drop21
 game: 1.67 km to Drop21
-anchors: Dave 58.01,-3.86; Drop21 58.00,-3.88
+anchors: HostPlayer 58.01,-3.86; Drop21 58.00,-3.88
 ```
 
 The anchor offset accounts for ~1.6 km.

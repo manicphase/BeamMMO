@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::interest::Radii;
 
+/// P2P TCP ports the Linux package allows in ufw and the README documents.
+/// The default port is inside; if it is busy the agent takes the next free
+/// port in this range, so a firewall rule for the range always covers it.
+pub const P2P_TCP_RANGE: (u16, u16) = (41200, 41299);
+/// UDP fast-path (hole punching) ports, as for [`P2P_TCP_RANGE`].
+pub const P2P_UDP_RANGE: (u16, u16) = (59000, 59099);
+
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
     /// Shared session/map key. Peers with different keys never talk.
@@ -34,6 +41,9 @@ pub struct AgentConfig {
     pub relays: Vec<String>,
     /// Disable NAT fallback relaying entirely.
     pub no_relay: bool,
+    /// Relay for NATed players once our TCP port is reachable from the
+    /// internet (`--no-volunteer-relay` turns it off).
+    pub volunteer_relay: bool,
     /// Try to open the P2P ports on the router automatically.
     pub no_port_forward: bool,
     pub upnp: bool,
@@ -117,7 +127,6 @@ pub struct SavedConfig {
     pub render_target_ups: u32,
     pub render_target_fps: u32,
     pub simplify_remote_vehicles: bool,
-    pub bt_dht: bool,
 }
 
 impl Default for SavedConfig {
@@ -138,7 +147,6 @@ impl Default for SavedConfig {
             render_target_ups: cfg.render_target_ups,
             render_target_fps: cfg.render_target_fps,
             simplify_remote_vehicles: cfg.simplify_remote_vehicles,
-            bt_dht: cfg.bt_dht,
         }
     }
 }
@@ -229,7 +237,6 @@ impl SavedConfig {
         cfg.render_target_ups = self.render_target_ups.max(1);
         cfg.render_target_fps = self.render_target_fps.max(1);
         cfg.simplify_remote_vehicles = self.simplify_remote_vehicles;
-        cfg.bt_dht = self.bt_dht;
     }
 
     pub fn from_cfg(cfg: &AgentConfig) -> Self {
@@ -248,7 +255,6 @@ impl SavedConfig {
             render_target_ups: cfg.render_target_ups,
             render_target_fps: cfg.render_target_fps,
             simplify_remote_vehicles: cfg.simplify_remote_vehicles,
-            bt_dht: cfg.bt_dht,
         }
     }
 }
@@ -291,6 +297,7 @@ impl Default for AgentConfig {
             ai_traffic: true,
             relays: Vec::new(),
             no_relay: false,
+            volunteer_relay: true,
             no_port_forward: false,
             upnp: true,
             natpmp: true,
@@ -317,7 +324,7 @@ impl Default for AgentConfig {
             shrink_ratio: 1.00,
             max_radius: 50_000.0,
             host: false,
-            bt_dht: false,
+            bt_dht: true,
             seed_only: false,
             private_mode: false,
             hub_token: None,
@@ -442,6 +449,7 @@ impl AgentConfig {
                 "--seed" => cfg.seed = Some(value("--seed")?),
                 "--relay" => cfg.relays.push(value("--relay")?),
                 "--no-relay" => cfg.no_relay = true,
+                "--no-volunteer-relay" => cfg.volunteer_relay = false,
                 "--no-port-forward" => cfg.no_port_forward = true,
                 "--no-upnp" => cfg.upnp = false,
                 "--no-nat-pmp" => cfg.natpmp = false,
@@ -545,6 +553,7 @@ impl AgentConfig {
                     cfg.download_gossip = gs;
                 }
                 "--host" => cfg.host = true,
+                // Mainline is always on; kept so old launch scripts still parse.
                 "--bt-dht" => cfg.bt_dht = true,
                 "--no-bt-dht" => cfg.bt_dht = false,
                 "--seed-only" | "--no-game" => {
@@ -569,6 +578,7 @@ impl AgentConfig {
             // direct path; everything goes through the hub.
             cfg.punch = false;
             cfg.no_port_forward = true;
+            cfg.volunteer_relay = false;
             cfg.upnp = false;
             cfg.natpmp = false;
             cfg.stun = false;
@@ -614,14 +624,16 @@ OPTIONS:
                               advertise no direct endpoint (requires --seed).
   --hub-token <TOKEN>         Proxy account token (or BEAM_HUB_TOKEN env).
   --relay <IP:PORT>           Additional relay endpoint (repeatable).
+  --no-volunteer-relay        Do not relay for NATed players, even when your
+                              TCP port is reachable from the internet.
   --no-relay                  Never fall back to seed relaying for NAT.
   --no-port-forward           Do not try UPnP/NAT-PMP port mapping.
   --no-upnp                   Disable UPnP IGD port mapping.
   --no-nat-pmp                Disable NAT-PMP port mapping.
   --no-stun                   Disable STUN external-address lookup.
   --host                      Act as the swarm bootstrap seed.
-  --bt-dht                    Discover peers through the public Mainline DHT.
-  --no-bt-dht                 Disable Mainline DHT discovery.
+  --no-bt-dht                 Disable Mainline DHT discovery (tests/offline only;
+                              it is always on otherwise, except in private mode).
   --seed-only, --no-game      Run only the swarm node (public relay seed).
   --verbose, -v               Log discovered peers and connection changes.
   --peer-cache <FILE>         Remember peers in FILE for seedless bootstrapping.

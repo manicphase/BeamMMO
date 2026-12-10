@@ -410,10 +410,11 @@ fn admin_revoke(
 
 fn bootstrap_json(state: &HubState) -> String {
     format!(
-        "{{\"seed\":\"{}\",\"p2p\":\"{}\",\"udp\":\"\",\"session\":\"0x{:x}\",\"protocol\":5,\"require_accounts\":{},\"private_proxy\":true}}",
+        "{{\"seed\":\"{}\",\"p2p\":\"{}\",\"udp\":\"\",\"session\":\"0x{:x}\",\"protocol\":{},\"require_accounts\":{},\"private_proxy\":true}}",
         escape_json(&state.seed),
         escape_json(&state.seed),
         state.session,
+        crate::protocol::VERSION,
         state.accounts.require_accounts
     )
 }
@@ -438,9 +439,10 @@ fn status_json(state: &HubState) -> String {
         ));
     }
     format!(
-        "{{\"name\":\"BeamMMO Hub\",\"seed\":\"{}\",\"session\":\"0x{:x}\",\"protocol\":5,\"require_accounts\":{},\"closed_registration\":{},\"accounts\":{},\"known\":{},\"active\":{},\"hidden\":{},\"relayed\":{},\"candidates\":{},\"bytes_sent\":{},\"bytes_dropped\":{},\"uptime_ms\":{},\"peers\":[{}]}}",
+        "{{\"name\":\"BeamMMO Hub\",\"seed\":\"{}\",\"session\":\"0x{:x}\",\"protocol\":{},\"require_accounts\":{},\"closed_registration\":{},\"accounts\":{},\"known\":{},\"active\":{},\"hidden\":{},\"relayed\":{},\"candidates\":{},\"bytes_sent\":{},\"bytes_dropped\":{},\"uptime_ms\":{},\"peers\":[{}]}}",
         escape_json(&state.seed),
         state.session,
+        crate::protocol::VERSION,
         state.accounts.require_accounts,
         state.accounts.closed_registration,
         state.accounts.account_count(),

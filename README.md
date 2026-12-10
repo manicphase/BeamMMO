@@ -20,15 +20,28 @@ for the architecture, build/run instructions and the BeamNG/BeamMP setup.
 
 # Quick play
 
-- Download and run the latest installer for your operating system
-- Start BeamMMO
-- In the UI that opens, in the Bootstrap & Internet section either
-- - Paste a friends bootstrap address, or
-  - - Make sure port forwarding is enabled on your router and make sure the button under "INTERNET ACCESS" says "Public access enabled"
-    - Copy your address from YOUR BOOTSTRAP ADDRESS (it should not start 127. or 192.)
-    - Send that address to your friend
-- Start BeamNG and join a map (BeamNG.earth also works!)
-- Meet your friend in the game
-- Add as many people as you want to join your session
+1. Download and run the latest installer for your operating system
+   (`BeamMMO-Setup-<version>.exe` on Windows, `beammo_<version>_amd64.deb` on
+   Linux).
+2. Start BeamMMO. When it asks for a seed, just press Enter. The dashboard
+   opens in your browser.
+3. Start BeamNG.drive (from Steam, or the dashboard's Launch BeamNG button).
+   The BeamMMO mod is installed and enabled for you.
+4. Load a map in Freeroam (BeamNG.earth also works!).
+5. Everyone else on the same map finds you automatically, and you meet them in
+   the game.
 
-This mod features gossip protocols which will automatically add other seen players as potential peers, growing to unlimited players. Leaving the game will not disconnect bootstrapped peers from each other or their games. Once a critical mass of players is reached, you probably won't need to bootstrap anymore.
+There are no addresses to swap and no port forwarding to set up. The agent
+finds the other players on your map through the BitTorrent Mainline DHT, then
+connects to them directly, punching through home routers where it can. If two
+players can't reach each other directly, another player who can reach both
+relays for them.
+
+Each map is its own session. To play only with friends, set the same server key
+in the dashboard's "Session and server key" panel. Players see only others with
+the same map and key.
+
+If Mainline is blocked on your network, you can still paste a friend's bootstrap
+address into the dashboard's "Bootstrap & internet" section. Once you're
+connected, gossip adds every player you see as a peer, so the swarm keeps
+growing, and leaving the game doesn't disconnect other players from each other.

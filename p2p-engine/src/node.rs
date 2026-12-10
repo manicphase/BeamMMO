@@ -8,7 +8,29 @@ use crate::interest::{
 };
 use crate::math::Vec3;
 use crate::protocol::{Body, Envelope, PeerDescriptor, MAX_RELAY_FRAME};
-use crate::transport::{Endpoint, Inbound, Transport};
+use crate::rudp::{Fragment, RelIn, RelOut};
+use crate::transport::{is_public_ip, split_tag, Endpoint, Inbound, Transport};
+
+/// True when `endpoint` is `ip:port` with an internet-routable IP.
+fn endpoint_is_public(endpoint: &[u8]) -> bool {
+    std::str::from_utf8(endpoint)
+        .ok()
+        .and_then(|e| e.parse::<std::net::SocketAddr>().ok())
+        .map(|addr| is_public_ip(addr.ip()))
+        .unwrap_or(false)
+}
+
+/// Replace `current` with `observed` unless that would swap a public address
+/// for a LAN one. A LAN peer sees our LAN address, which is useless to
+/// players elsewhere; once we know our public address we keep advertising it.
+fn prefer_public(current: &mut Endpoint, observed: &[u8]) {
+    if observed.is_empty() || current.as_slice() == observed {
+        return;
+    }
+    if endpoint_is_public(observed) || !endpoint_is_public(current) {
+        *current = observed.to_vec();
+    }
+}
 
 const HELLO_RETRY_MS: u64 = 1000;
 const HELLO_BURST_PER_TICK: usize = 2;
@@ -22,6 +44,18 @@ const MAX_RELIABLE_ATTEMPTS: u32 = 6;
 const RETRY_BACKOFF_MS: u64 = 250;
 const MAX_RETRY_BACKOFF_MS: u64 = 5_000;
 const CANDIDATE_TIMEOUT_MS: u64 = 120_000;
+/// Connection reversal: hops a `Connect` request may travel.
+const CONNECT_TTL: u8 = 4;
+/// Minimum gap between `Connect` requests for one candidate.
+const CONNECT_REQUEST_INTERVAL_MS: u64 = 3_000;
+/// `Connect` requests per candidate. Two NATed peers can never connect
+/// directly, so they must not ask each other forever.
+const MAX_CONNECT_REQUESTS: u32 = 5;
+/// `Connect` requests handled (answered or forwarded) per tick.
+const MAX_CONNECTS_PER_TICK: usize = 16;
+/// How long a Locate hop is remembered as the way back to its origin.
+const REVERSE_ROUTE_TTL_MS: u64 = 60_000;
+const MAX_REVERSE_ROUTES: usize = 4096;
 const MAX_CANDIDATES: usize = 4096;
 const MAX_RELAYS_PER_TICK: usize = 256;
 /// UDP probe cadence per peer.
@@ -35,6 +69,53 @@ const FAST_PATH_TIMEOUT_MS: u64 = 30_000;
 /// Datagrams larger than this fall back to the reliable TCP path.
 const FAST_MAX_DATAGRAM: usize = 1_200;
 const FAST_BURST_PER_TICK: usize = 8;
+/// Attempts at a Mainline-found UDP address, one every
+/// [`TRANSIENT_PUNCH_INTERVAL_MS`]: two minutes, longer than one Mainline
+/// lookup cycle (60 s), so the other player finds us while we still punch.
+const TRANSIENT_PUNCH_ATTEMPTS: u8 = 60;
+const TRANSIENT_PUNCH_INTERVAL_MS: u64 = 2_000;
+const MAX_TRANSIENT_PUNCHES: usize = 64;
+/// Peers we keep reliable-UDP receive state for.
+const MAX_REL_PEERS: usize = 512;
+/// Symmetric-NAT (birthday) punching. The symmetric side opens this many
+/// sockets toward the peer; the cone side probes random ports on its IP. With
+/// 256 open mappings, 1500 random probes hit one with ~99.7% probability.
+const SPRAY_SOCKETS: usize = 256;
+const SPRAY_INTERVAL_MS: u64 = 2_000;
+const HARD_PROBES_PER_TICK: usize = 4;
+const HARD_MAX_PROBES: u32 = 1_500;
+/// Ports either side of the peer's last known port tried first (many
+/// symmetric NATs allocate nearby ports).
+const HARD_PREDICT_SPAN: u32 = 16;
+const HARD_WINDOW_MS: u64 = 25_000;
+const HARD_COOLDOWN_MS: u64 = 60_000;
+const HARD_MAX_ROUNDS: u32 = 3;
+/// Odd, not divisible by 3 or 7: steps through every port of 1024..=65535.
+const HARD_PORT_STEP: u64 = 40_507;
+const PORT_SPACE: u64 = 64_512;
+const MAX_UDP_OBSERVATIONS: usize = 16;
+
+/// Our UDP NAT's mapping behaviour, learned from how different peers see our
+/// fast-path socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UdpNat {
+    #[default]
+    Unknown,
+    /// Same public port for every destination: plain hole punching works.
+    Cone,
+    /// A new public port per destination: needs birthday punching.
+    Symmetric,
+}
+
+/// One symmetric-NAT punching attempt toward a peer.
+struct HardPunch {
+    window_start: u64,
+    resume_ms: u64,
+    rounds: u32,
+    last_spray_ms: u64,
+    probes: u32,
+    perm_offset: u64,
+}
 /// Location announcements fan out to the closest known peers and are forwarded
 /// only towards keys closer to the target.
 const LOCATE_FANOUT: usize = 3;
@@ -43,6 +124,41 @@ const LOCATE_FORWARD_FANOUT: usize = 1;
 const LOCATE_TTL: u8 = 4;
 /// A `(origin, key)` Locate seen within this window is dropped as a duplicate.
 const LOCATE_SEEN_MS: u64 = 20_000;
+/// Location keys move with the cars. A key we did not get from the peer's own
+/// positions (FindNode answers), or of a peer we are no longer connected to,
+/// is dropped this long after we learned it.
+const SECONDHAND_KEY_TTL_MS: u64 = 30_000;
+
+/// Location-DHT contacts are kept connected even when they are outside every
+/// distance band (no Updates flow): a Ping when they have been silent this
+/// long. Without it, far routing contacts time out after `peer_timeout_ms`.
+const DHT_KEEPALIVE_MS: u64 = 5_000;
+/// At most this many contacts are kept alive that way: the K closest by key
+/// plus one per non-empty bucket.
+const DHT_KEEPALIVE_MAX: usize = 16;
+
+/// Dial attempts for an address found through Mainline before forgetting it.
+const TRANSIENT_SEED_ATTEMPTS: u8 = 3;
+const TRANSIENT_SEED_RETRY_MS: u64 = 2_000;
+const MAX_TRANSIENT_SEEDS: usize = 64;
+
+/// An address we were told about (Mainline DHT) but do not trust or keep:
+/// dialled a few times, then dropped. Never a bootstrap seed or relay.
+#[derive(Clone, Copy, Debug)]
+struct TransientSeed {
+    attempts: u8,
+    next_ms: u64,
+}
+
+/// A location key and where it came from.
+#[derive(Clone, Copy, Debug)]
+struct KnownKey {
+    key: u64,
+    /// When we learned it.
+    at: u64,
+    /// From the peer's own position updates (vs. a third party's FindNode).
+    firsthand: bool,
+}
 
 /// Configuration for a [`Node`].
 #[derive(Clone, Debug)]
@@ -76,6 +192,9 @@ pub struct NodeConfig {
     pub relay_via: Vec<Endpoint>,
     /// Forward [`Body::Relay`] frames between other peers. Enable on the seed.
     pub relay_for_others: bool,
+    /// Route our own traffic through relays (configured hubs or volunteers)
+    /// when a peer cannot be reached directly. Off for `--no-relay`.
+    pub use_relays: bool,
     /// Hide this peer's endpoints and force all peer traffic through a relay hub.
     pub private_mode: bool,
     pub peer_timeout_ms: u64,
@@ -100,6 +219,7 @@ impl Default for NodeConfig {
             advertise_as_bootstrap: false,
             relay_via: Vec::new(),
             relay_for_others: false,
+            use_relays: true,
             private_mode: false,
             peer_timeout_ms: 15_000,
         }
@@ -163,6 +283,21 @@ pub struct NodeStats {
     pub fast_paths: usize,
     pub fast_bytes_sent: u64,
     pub fast_messages_sent: u64,
+    /// Peers whose reliable traffic currently uses the reliable UDP channel.
+    pub rel_channels: usize,
+    pub rel_messages_sent: u64,
+    pub rel_messages_received: u64,
+    pub rel_retransmits: u64,
+    /// Reliable UDP channels that gave up and fell back to TCP/relay.
+    pub rel_failures: u64,
+    /// `Relay` frames we forwarded for other peers.
+    pub relay_forwarded: u64,
+    /// 0 unknown, 1 cone, 2 symmetric (see [`UdpNat`]).
+    pub udp_nat: u8,
+    /// Birthday-punching rounds sent from our spray sockets.
+    pub hard_sprays: u64,
+    /// Random-port probes sent toward symmetric-NAT peers.
+    pub hard_probes: u64,
     pub bytes_sent: u64,
     pub messages_sent: u64,
     pub bytes_dropped: u64,
@@ -180,12 +315,25 @@ pub struct DhtStats {
     pub forwarded: u64,
     pub bootstraps: u64,
     pub duplicates: u64,
+    /// Location keys dropped as stale (second-hand or disconnected).
+    pub expired_keys: u64,
+    /// Routing-table rebuilds: full (first key only) and partial (moves).
+    pub full_rebuilds: u64,
+    pub partial_rebuilds: u64,
+    /// Location-DHT contacts kept alive, and keep-alive Pings sent.
+    pub keepalive_contacts: usize,
+    pub keepalives: u64,
     pub last_announce_ms: u64,
     pub buckets: usize,
     pub non_empty_buckets: usize,
     pub contacts: usize,
     pub findnode_sent: u64,
     pub findnode_received: u64,
+    /// Connection reversal: `Connect` requests sent, forwarded for others,
+    /// and answered by dialling the requester.
+    pub connect_sent: u64,
+    pub connect_forwarded: u64,
+    pub connect_answered: u64,
 }
 
 /// Events surfaced to the game/application layer.
@@ -322,6 +470,19 @@ struct Candidate {
     last_refresh_ms: u64,
     /// A cached/bootstrap seed may be dialled even outside the gossip radius.
     bootstrap: bool,
+    /// Found by the location DHT (Locate/FindNode): dialled whatever its
+    /// distance, so the DHT can reach the closest players on sparse maps.
+    dht: bool,
+    /// Connected peer that told us about this candidate. If our direct dials
+    /// fail (the candidate cannot accept TCP), a `Connect` request through it
+    /// asks the candidate to dial us instead.
+    via: Option<PeerId>,
+    last_connect_ms: u64,
+    connect_requests: u32,
+    /// Last Hello sent straight to the candidate's UDP endpoint (hole punch).
+    last_udp_hello_ms: u64,
+    /// The candidate asked us (via `Connect`) to reach it: punch immediately.
+    punch: bool,
 }
 
 /// A peer remembered for the on-disk bootstrap cache.
@@ -429,7 +590,8 @@ pub struct Node {
     position: Vec3,
     location_key: u64,
     routing: RoutingTable,
-    known_keys: HashMap<PeerId, u64>,
+    known_keys: HashMap<PeerId, KnownKey>,
+    expired_keys: u64,
     dht_lookup: Option<DhtLookup>,
     locate_announcements: u64,
     locate_messages: u64,
@@ -437,6 +599,13 @@ pub struct Node {
     locate_forwarded: u64,
     locate_bootstraps: u64,
     locate_duplicates: u64,
+    /// Locate origin -> (previous hop, expiry): the way back to a peer we may
+    /// not be connected to, used to route `Connect` requests.
+    reverse_routes: HashMap<PeerId, (PeerId, u64)>,
+    connects_this_tick: usize,
+    connect_sent: u64,
+    connect_forwarded: u64,
+    connect_answered: u64,
     /// `(origin, key)` -> expiry of recently handled Locate messages.
     locate_seen: HashMap<(PeerId, u64), u64>,
     findnode_sent: u64,
@@ -452,10 +621,35 @@ pub struct Node {
     hidden_auth: HiddenAuth,
     blocked_peers: std::collections::HashSet<PeerId>,
     seed_hello_nonces: std::collections::HashSet<u64>,
+    /// Mainline-found addresses still being tried.
+    transient_seeds: HashMap<Endpoint, TransientSeed>,
+    /// Hello nonce -> transient address, to recognise the answer.
+    transient_nonces: HashMap<u64, Endpoint>,
+    /// Peers that answered a transient dial: never written to the peer cache.
+    transient_peers: std::collections::HashSet<PeerId>,
+    transient_connected: u64,
+    transient_dropped: u64,
+    /// Last keep-alive Ping per location-DHT contact.
+    dht_last_ping: HashMap<PeerId, u64>,
+    next_dht_keepalive: u64,
+    dht_keepalives: u64,
+    dht_keepalive_contacts: usize,
     relay_hub_ids: std::collections::HashSet<PeerId>,
     next_private_keepalive: u64,
     /// Relayed frames forwarded during the current tick (abuse guard).
     relays_this_tick: usize,
+    /// Peers that reached us over the main (TCP) transport: a direct path
+    /// exists, so their reliable traffic stays there.
+    tcp_direct: std::collections::HashSet<PeerId>,
+    /// Reliable UDP channels (see [`crate::rudp`]).
+    rel_out: HashMap<PeerId, RelOut>,
+    rel_in: HashMap<PeerId, RelIn>,
+    /// Mainline-found UDP addresses: (attempts so far, next attempt).
+    transient_punches: HashMap<Endpoint, (u8, u64)>,
+    /// Responder IP -> how it saw our fast-path socket (IP, port).
+    udp_observations: HashMap<std::net::IpAddr, (std::net::IpAddr, u16)>,
+    udp_nat: UdpNat,
+    hard_punches: HashMap<PeerId, HardPunch>,
     bucket: TokenBucket,
     outbox: Vec<Outgoing>,
     seq: u64,
@@ -504,6 +698,7 @@ impl Node {
             location_key: 0,
             routing: RoutingTable::new(),
             known_keys: HashMap::new(),
+            expired_keys: 0,
             dht_lookup: None,
             locate_announcements: 0,
             locate_messages: 0,
@@ -511,6 +706,11 @@ impl Node {
             locate_forwarded: 0,
             locate_bootstraps: 0,
             locate_duplicates: 0,
+            reverse_routes: HashMap::new(),
+            connects_this_tick: 0,
+            connect_sent: 0,
+            connect_forwarded: 0,
+            connect_answered: 0,
             locate_seen: HashMap::new(),
             findnode_sent: 0,
             findnode_received: 0,
@@ -524,9 +724,25 @@ impl Node {
             hidden_auth: HiddenAuth::default(),
             blocked_peers: std::collections::HashSet::new(),
             seed_hello_nonces: std::collections::HashSet::new(),
+            transient_seeds: HashMap::new(),
+            transient_nonces: HashMap::new(),
+            transient_peers: std::collections::HashSet::new(),
+            transient_connected: 0,
+            transient_dropped: 0,
+            dht_last_ping: HashMap::new(),
+            next_dht_keepalive: 0,
+            dht_keepalives: 0,
+            dht_keepalive_contacts: 0,
             relay_hub_ids: std::collections::HashSet::new(),
             next_private_keepalive: 0,
             relays_this_tick: 0,
+            tcp_direct: std::collections::HashSet::new(),
+            rel_out: HashMap::new(),
+            rel_in: HashMap::new(),
+            transient_punches: HashMap::new(),
+            udp_observations: HashMap::new(),
+            udp_nat: UdpNat::Unknown,
+            hard_punches: HashMap::new(),
             bucket,
             outbox: Vec::new(),
             seq: 0,
@@ -545,6 +761,13 @@ impl Node {
     /// Attach the optional UDP fast-path transport. It carries only small,
     /// unreliable messages (positions/controller state); reliable state stays on
     /// the main transport.
+    /// Replace the main transport (e.g. after moving to another listening
+    /// port). Open connections close with the old one; peers that dialled us
+    /// reconnect to the endpoint advertised in our next updates.
+    pub fn replace_transport(&mut self, transport: Box<dyn Transport>) {
+        self.transport = transport;
+    }
+
     pub fn attach_fast_transport(&mut self, transport: Box<dyn Transport>) {
         if self.config.private_mode {
             // A private peer must not expose a UDP endpoint.
@@ -572,6 +795,12 @@ impl Node {
         if !endpoint.is_empty() {
             self.transport.set_advertised_endpoint(endpoint);
         }
+    }
+
+    /// True once a peer on a public address connected to our TCP port, which
+    /// proves the port is open (manual forward, DMZ or a public IP).
+    pub fn public_inbound_seen(&self) -> bool {
+        self.transport.public_inbound_seen()
     }
 
     pub fn fast_path_count(&self) -> usize {
@@ -611,19 +840,31 @@ impl Node {
         self.peers.get(&id).map(|peer| peer.descriptor.position)
     }
 
+    /// Move our own location key. The routing table re-buckets only what the
+    /// move can affect, and does nothing when the key is unchanged. Peers'
+    /// keys are kept current by `set_peer_location_key`.
     pub fn set_location_key(&mut self, key: u64) {
         self.location_key = key & dht::KEY_MASK;
         self.routing.set_local(self.location_key);
-        self.rebuild_routing();
     }
 
+    /// Set a connected peer's key from its own position (first-hand).
     pub fn set_peer_location_key(&mut self, id: PeerId, key: Option<u64>) {
+        let now = self.now;
         if let Some(peer) = self.peers.get_mut(&id) {
+            let key = key.map(|key| key & dht::KEY_MASK);
             peer.location_key = key;
             match key {
                 Some(key) => {
-                    self.known_keys.insert(id, key & dht::KEY_MASK);
-                    self.routing.upsert(id, key & dht::KEY_MASK, self.now);
+                    self.known_keys.insert(
+                        id,
+                        KnownKey {
+                            key,
+                            at: now,
+                            firsthand: true,
+                        },
+                    );
+                    self.routing.upsert(id, key, now);
                 }
                 None => {
                     self.known_keys.remove(&id);
@@ -633,14 +874,49 @@ impl Node {
         }
     }
 
-    fn rebuild_routing(&mut self) {
-        let local = self.location_key;
-        self.routing.set_local(local);
-        for peer in self.peers.values() {
-            if let Some(key) = peer.location_key {
-                self.routing
-                    .upsert(peer.descriptor.id, key & dht::KEY_MASK, self.now);
-            }
+    /// Record a key a third party told us about (FindNode). Never overrides a
+    /// connected peer's own key.
+    fn learn_secondhand_key(&mut self, id: PeerId, key: u64, now: u64) {
+        if self
+            .peers
+            .get(&id)
+            .is_some_and(|peer| peer.location_key.is_some())
+        {
+            return;
+        }
+        let key = key & dht::KEY_MASK;
+        self.known_keys.insert(
+            id,
+            KnownKey {
+                key,
+                at: now,
+                firsthand: false,
+            },
+        );
+        self.routing.upsert(id, key, now);
+    }
+
+    /// Drop keys that may no longer say where the player is: second-hand
+    /// keys, and keys of peers we are no longer connected to, once older
+    /// than `SECONDHAND_KEY_TTL_MS`.
+    fn expire_location_keys(&mut self, now: u64) {
+        let stale: Vec<PeerId> = self
+            .known_keys
+            .iter()
+            .filter(|(id, known)| {
+                let live = known.firsthand
+                    && self
+                        .peers
+                        .get(id)
+                        .is_some_and(|peer| peer.location_key.is_some());
+                !live && now.saturating_sub(known.at) > SECONDHAND_KEY_TTL_MS
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.known_keys.remove(&id);
+            self.routing.remove(id);
+            self.expired_keys += 1;
         }
     }
 
@@ -731,7 +1007,7 @@ impl Node {
             .known_keys
             .iter()
             .filter(|(id, _)| self.peers.contains_key(id) || self.candidates.contains_key(id))
-            .map(|(id, key)| (*id, *key))
+            .map(|(id, known)| (*id, known.key))
             .collect();
         for peer in self.peers.values() {
             if let Some(key) = peer.location_key {
@@ -817,12 +1093,20 @@ impl Node {
             forwarded: self.locate_forwarded,
             bootstraps: self.locate_bootstraps,
             duplicates: self.locate_duplicates,
+            expired_keys: self.expired_keys,
+            full_rebuilds: self.routing.rebuild_counts().0,
+            partial_rebuilds: self.routing.rebuild_counts().1,
+            keepalive_contacts: self.dht_keepalive_contacts,
+            keepalives: self.dht_keepalives,
             last_announce_ms: self.last_locate_announce,
             buckets: self.routing.bucket_count(),
             non_empty_buckets: self.routing.non_empty_buckets(),
             contacts: self.routing.len(),
             findnode_sent: self.findnode_sent,
             findnode_received: self.findnode_received,
+            connect_sent: self.connect_sent,
+            connect_forwarded: self.connect_forwarded,
+            connect_answered: self.connect_answered,
         }
     }
 
@@ -910,6 +1194,188 @@ impl Node {
         }
         self.next_bootstrap = 0;
         self.maybe_bootstrap(self.now);
+    }
+
+    /// Try an address found through the Mainline DHT. Unlike
+    /// [`Node::add_bootstrap_seed`] it is not kept: it gets a few Hello +
+    /// BootstrapRequest attempts, is forgotten once it answers or gives up,
+    /// is never used as a relay, and the peer behind it is never written to
+    /// the on-disk peer cache. Once connected it is an ordinary peer.
+    pub fn add_transient_seed(&mut self, endpoint: Endpoint) {
+        if endpoint.is_empty()
+            || endpoint == self.local_endpoint()
+            || self.config.bootstrap_seeds.contains(&endpoint)
+            || self.transient_seeds.contains_key(&endpoint)
+            || self.transient_seeds.len() >= MAX_TRANSIENT_SEEDS
+            || self
+                .peers
+                .values()
+                .any(|peer| peer.descriptor.endpoint == endpoint)
+        {
+            return;
+        }
+        self.transient_seeds.insert(
+            endpoint,
+            TransientSeed {
+                attempts: 0,
+                next_ms: 0,
+            },
+        );
+        self.dial_transient_seeds(self.now);
+    }
+
+    /// Mainline-found addresses still being dialled.
+    /// Volunteer as a relay: forward `Relay` frames for peers that cannot
+    /// reach each other, and advertise that in our descriptor. Turn on only
+    /// when our TCP port is reachable from the internet.
+    pub fn set_relay_for_others(&mut self, relay: bool) {
+        self.config.relay_for_others = relay;
+    }
+
+    pub fn relaying_for_others(&self) -> bool {
+        self.config.relay_for_others
+    }
+
+    /// Try a Mainline-found *UDP* address: for a few seconds send it a punch
+    /// and a Hello straight over the fast path. When the other player does
+    /// the same (it found our address the same way), both NATs open and the
+    /// pair connects with no relay; reliable traffic then uses the reliable
+    /// UDP channel.
+    pub fn add_transient_punch(&mut self, endpoint: Endpoint) {
+        if self.fast.is_none()
+            || self.config.private_mode
+            || endpoint.is_empty()
+            || endpoint == self.fast_public_endpoint
+            || self.transient_punches.len() >= MAX_TRANSIENT_PUNCHES
+        {
+            return;
+        }
+        if self
+            .peers
+            .values()
+            .any(|peer| peer.observed_udp.as_ref() == Some(&endpoint))
+        {
+            return;
+        }
+        self.transient_punches.entry(endpoint).or_insert((0, 0));
+    }
+
+    fn punch_transients(&mut self, now: u64) {
+        if self.transient_punches.is_empty() {
+            return;
+        }
+        let due: Vec<Endpoint> = self
+            .transient_punches
+            .iter()
+            .filter(|(_, (_, next))| now >= *next)
+            .map(|(endpoint, _)| endpoint.clone())
+            .collect();
+        for endpoint in due {
+            let Some(entry) = self.transient_punches.get_mut(&endpoint) else {
+                continue;
+            };
+            if entry.0 >= TRANSIENT_PUNCH_ATTEMPTS {
+                self.transient_punches.remove(&endpoint);
+                continue;
+            }
+            entry.0 += 1;
+            entry.1 = now + TRANSIENT_PUNCH_INTERVAL_MS;
+            self.send_udp_hello(None, &endpoint, now);
+        }
+    }
+
+    /// Punch + Hello straight to a UDP endpoint. The first datagrams are often
+    /// dropped by the other NAT; they still open ours for the other side's.
+    fn send_udp_hello(&mut self, to: Option<PeerId>, endpoint: &[u8], now: u64) {
+        let nonce = self.nonce(now, 0x0d9_u64 ^ endpoint.len() as u64);
+        let punch = self.envelope_bytes(now, Body::Punch { nonce });
+        self.fast_transport_send(to, endpoint, &punch);
+        let my = self.local_descriptor(now);
+        let hello = self.envelope_bytes(
+            now,
+            Body::Hello {
+                descriptor: my,
+                nonce,
+                token: String::new(),
+            },
+        );
+        self.fast_transport_send(to, endpoint, &hello);
+    }
+
+    pub fn transient_punch_count(&self) -> usize {
+        self.transient_punches.len()
+    }
+
+    pub fn transient_seed_count(&self) -> usize {
+        self.transient_seeds.len()
+    }
+
+    /// `(answered, dropped)` Mainline-found addresses so far.
+    pub fn transient_seed_stats(&self) -> (u64, u64) {
+        (self.transient_connected, self.transient_dropped)
+    }
+
+    fn dial_transient_seeds(&mut self, now: u64) {
+        // Forget answered peers that are gone, so the set stays small.
+        let peers = &self.peers;
+        let candidates = &self.candidates;
+        self.transient_peers
+            .retain(|id| peers.contains_key(id) || candidates.contains_key(id));
+        if self.transient_seeds.is_empty() {
+            return;
+        }
+        let connected: Vec<Endpoint> = self
+            .transient_seeds
+            .keys()
+            .filter(|ep| self.peers.values().any(|p| &p.descriptor.endpoint == *ep))
+            .cloned()
+            .collect();
+        for ep in connected {
+            self.transient_seeds.remove(&ep);
+        }
+        let mut due: Vec<Endpoint> = Vec::new();
+        let mut dropped: Vec<Endpoint> = Vec::new();
+        for (ep, seed) in self.transient_seeds.iter_mut() {
+            if now < seed.next_ms {
+                continue;
+            }
+            if seed.attempts >= TRANSIENT_SEED_ATTEMPTS {
+                dropped.push(ep.clone());
+                continue;
+            }
+            seed.attempts += 1;
+            seed.next_ms = now + TRANSIENT_SEED_RETRY_MS;
+            due.push(ep.clone());
+        }
+        for ep in dropped {
+            self.transient_seeds.remove(&ep);
+            self.transient_nonces.retain(|_, e| *e != ep);
+            self.transient_dropped += 1;
+        }
+        if due.is_empty() {
+            return;
+        }
+        let my = self.local_descriptor(now);
+        for ep in due {
+            // Distinct per address: several may be dialled in one tick.
+            let salt = crate::identity::fnv1a64(&ep, 0x7a5e);
+            let nonce = self.nonce(now, salt);
+            if self.transient_nonces.len() >= 4 * MAX_TRANSIENT_SEEDS {
+                self.transient_nonces.clear();
+            }
+            self.transient_nonces.insert(nonce, ep.clone());
+            self.queue_control(
+                None,
+                ep.clone(),
+                Body::Hello {
+                    descriptor: my.clone(),
+                    nonce,
+                    token: self.hub_token.clone(),
+                },
+                now,
+            );
+            self.queue_control_band(None, ep, Body::BootstrapRequest, Some(Tier::Gossip), now);
+        }
     }
 
     /// Configure the seed's private-proxy account check.
@@ -1006,6 +1472,7 @@ impl Node {
     pub fn tick(&mut self, now: u64) -> Vec<NodeEvent> {
         self.now = now;
         self.relays_this_tick = 0;
+        self.connects_this_tick = 0;
         let mut events = Vec::new();
 
         if self.last_tick == 0 {
@@ -1027,15 +1494,29 @@ impl Node {
             for packet in fast_inbox {
                 self.handle_fast_inbound(packet, now, &mut events);
             }
+            let stun = self
+                .fast
+                .as_mut()
+                .map(|transport| transport.take_stun_results())
+                .unwrap_or_default();
+            for (server, mapped) in stun {
+                self.note_udp_observation(&server, &mapped);
+                prefer_public(&mut self.fast_public_endpoint, &mapped);
+            }
         }
 
         self.expire_peers(now, &mut events);
         self.expire_candidates(now);
+        self.expire_location_keys(now);
+        self.dial_transient_seeds(now);
+        self.punch_transients(now);
+        self.dht_keepalive(now);
         self.adapt_radii(now, &mut events);
         self.recompute(now, &mut events);
         self.maybe_bootstrap(now);
         self.queue_candidate_hellos(now);
         self.maintain_fast_paths(now, &mut events);
+        self.maintain_hard_punches(now);
         if self.config.private_mode && now >= self.next_private_keepalive {
             self.next_private_keepalive = now + 5_000;
             for hub in self.relay_hubs() {
@@ -1073,6 +1554,9 @@ impl Node {
         // accepted TCP connection this is the only usable reply path.
         if !packet.reply.is_empty() {
             self.transport.learn(envelope.sender, &packet.reply);
+        }
+        if envelope.sender != self.local_id() && !matches!(envelope.body, Body::Relay { .. }) {
+            self.tcp_direct.insert(envelope.sender);
         }
         self.process_envelope(
             envelope,
@@ -1134,14 +1618,27 @@ impl Node {
         // Any UDP packet from this peer reveals its NAT-observed endpoint. Keep
         // that in preference to the address the peer advertises about itself,
         // which is usually a private LAN address.
+        // A spray socket's packets carry a `#tag`: replies must leave through
+        // that socket, but the peer's endpoint itself is the untagged part.
+        let (remote, spray_tag) = split_tag(&source);
+        let remote = remote.to_vec();
         if let Some(peer) = self.peers.get_mut(&from) {
             peer.last_heard = now;
+            // Send to where its packets come from, but tell others its public
+            // address (a LAN source is only reachable from this LAN).
             peer.observed_udp = Some(source.clone());
-            peer.descriptor.udp_endpoint = source.clone();
+            prefer_public(&mut peer.descriptor.udp_endpoint, &remote);
         }
         self.mark_fast_path(from, source.clone(), now, events);
+        self.hard_punches.remove(&from);
+        if !self.transient_punches.is_empty() {
+            self.transient_punches.remove(&remote);
+        }
 
         match &envelope.body {
+            Body::Rel { .. } | Body::RelAck { .. } => {
+                self.handle_rel(envelope, &reply, now, events);
+            }
             Body::UdpProbe { nonce } => {
                 let bytes = self.envelope_bytes(
                     now,
@@ -1153,8 +1650,11 @@ impl Node {
                 self.fast_transport_send(Some(from), &reply, &bytes);
             }
             Body::UdpProbeReply { observed, .. } => {
-                if !observed.is_empty() && *observed != self.fast_public_endpoint {
-                    self.fast_public_endpoint = observed.clone();
+                // Only the main socket's mapping describes us; a spray socket
+                // has its own.
+                if spray_tag.is_none() {
+                    self.note_udp_observation(&remote, observed);
+                    prefer_public(&mut self.fast_public_endpoint, observed);
                 }
             }
             Body::Punch { nonce } => {
@@ -1196,6 +1696,384 @@ impl Node {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Reliable UDP channel
+    // -----------------------------------------------------------------------
+
+    /// Reliable traffic to `to` uses the reliable UDP channel when a punched
+    /// path exists and no direct TCP connection does (both peers behind NAT,
+    /// or we only reach it through a relay).
+    fn rel_eligible(&self, to: PeerId) -> bool {
+        self.fast.is_some()
+            && !self.config.private_mode
+            && self.fast_paths.contains_key(&to)
+            && !self.tcp_direct.contains(&to)
+            && !self.relay_hub_ids.contains(&to)
+    }
+
+    fn rel_enqueue(&mut self, to: PeerId, bytes: Vec<u8>, now: u64) -> bool {
+        if !self.rel_out.contains_key(&to) {
+            // Wall-clock entropy: node time restarts at 0 with the agent, and
+            // a reused epoch would make the receiver drop the new channel.
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let peer = u64::from_le_bytes(to.0[..8].try_into().unwrap_or([0; 8]));
+            let epoch = self.nonce(now, 0x7e1 ^ peer ^ wall);
+            self.rel_out.insert(to, RelOut::new(epoch));
+        }
+        let pushed = self
+            .rel_out
+            .get_mut(&to)
+            .map(|channel| channel.push(bytes))
+            .unwrap_or(false);
+        if pushed {
+            self.stats.rel_messages_sent = self.stats.rel_messages_sent.saturating_add(1);
+        }
+        pushed
+    }
+
+    fn handle_rel(
+        &mut self,
+        envelope: Envelope,
+        reply: &[u8],
+        now: u64,
+        events: &mut Vec<NodeEvent>,
+    ) {
+        let from = envelope.sender;
+        match envelope.body {
+            Body::RelAck { epoch, next, bits } => {
+                if let Some(channel) = self.rel_out.get_mut(&from) {
+                    channel.on_ack(epoch, next, bits, now);
+                }
+            }
+            Body::Rel {
+                epoch,
+                seq,
+                index,
+                count,
+                data,
+            } => {
+                if !self.rel_in.contains_key(&from) && self.rel_in.len() >= MAX_REL_PEERS {
+                    return;
+                }
+                let messages = self.rel_in.entry(from).or_default().on_fragment(
+                    epoch,
+                    Fragment {
+                        seq,
+                        index,
+                        count,
+                        data,
+                    },
+                );
+                for bytes in messages {
+                    let Ok(inner) = Envelope::decode(&bytes) else {
+                        continue;
+                    };
+                    // Only the channel's owner may speak on it, and channel or
+                    // relay frames never nest.
+                    if inner.sender != from
+                        || inner.session != self.config.session
+                        || matches!(
+                            inner.body,
+                            Body::Rel { .. } | Body::RelAck { .. } | Body::Relay { .. }
+                        )
+                    {
+                        continue;
+                    }
+                    self.stats.rel_messages_received =
+                        self.stats.rel_messages_received.saturating_add(1);
+                    self.process_envelope(inner, bytes.len(), &[], reply, false, false, now, events);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Send due fragments and acknowledgements on every reliable channel.
+    fn pump_rel(&mut self, now: u64, events: &mut Vec<NodeEvent>) {
+        let ids: Vec<PeerId> = self.rel_out.keys().copied().collect();
+        let mut broken: Vec<PeerId> = Vec::new();
+        for id in ids {
+            let Some(endpoint) = self.fast_paths.get(&id).cloned() else {
+                broken.push(id);
+                continue;
+            };
+            let Some(mut channel) = self.rel_out.remove(&id) else {
+                continue;
+            };
+            let bucket = &mut self.bucket;
+            let result = channel.poll(now, &mut |len| bucket.try_take(len + 64, now));
+            let epoch = channel.epoch();
+            let retransmits = channel.retransmits;
+            match result {
+                Ok(fragments) => {
+                    for fragment in fragments {
+                        let bytes = self.envelope_bytes(
+                            now,
+                            Body::Rel {
+                                epoch,
+                                seq: fragment.seq,
+                                index: fragment.index,
+                                count: fragment.count,
+                                data: fragment.data,
+                            },
+                        );
+                        self.stats.bytes_sent += bytes.len() as u64;
+                        self.stats.messages_sent += 1;
+                        self.fast_transport_send(Some(id), &endpoint, &bytes);
+                    }
+                    channel.retransmits = 0;
+                    self.stats.rel_retransmits = self.stats.rel_retransmits.saturating_add(retransmits);
+                    // An idle channel is kept: its epoch continues for the
+                    // next message so the receiver need not resync.
+                    self.rel_out.insert(id, channel);
+                }
+                Err(_) => {
+                    self.rel_out.insert(id, channel);
+                    broken.push(id);
+                }
+            }
+        }
+        for id in broken {
+            // The punched path stopped working: forget it and hand whatever
+            // was not acknowledged back to TCP/relay.
+            if self.fast_paths.remove(&id).is_some() {
+                self.fast_last_inbound.remove(&id);
+                self.fast_last_keepalive.remove(&id);
+                events.push(NodeEvent::FastPathLost { id });
+            }
+            self.rel_fallback(id, now);
+        }
+
+        let acks: Vec<(PeerId, (u64, u64, u64))> = self
+            .rel_in
+            .iter_mut()
+            .filter_map(|(id, channel)| channel.take_ack().map(|ack| (*id, ack)))
+            .collect();
+        for (id, (epoch, next, bits)) in acks {
+            let Some(endpoint) = self.fast_paths.get(&id).cloned() else {
+                continue;
+            };
+            let bytes = self.envelope_bytes(now, Body::RelAck { epoch, next, bits });
+            self.fast_transport_send(Some(id), &endpoint, &bytes);
+        }
+    }
+
+    /// Close the reliable channel to `id` and re-send its unacknowledged
+    /// messages over TCP or a relay.
+    fn rel_fallback(&mut self, id: PeerId, now: u64) {
+        let Some(channel) = self.rel_out.remove(&id) else {
+            return;
+        };
+        let unacked = channel.into_unacked();
+        if unacked.is_empty() {
+            return;
+        }
+        self.stats.rel_failures = self.stats.rel_failures.saturating_add(1);
+        let addr = self
+            .peers
+            .get(&id)
+            .map(|peer| peer.descriptor.endpoint.clone())
+            .unwrap_or_default();
+        for bytes in unacked {
+            self.outbox.push(Outgoing {
+                to: Some(id),
+                addr: addr.clone(),
+                bytes,
+                priority: Tier::RealTime,
+                reliable: true,
+                fast_ok: false,
+                account_band: None,
+                attempts: 0,
+                next_try_ms: now,
+            });
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Symmetric NAT
+    // -----------------------------------------------------------------------
+
+    pub fn udp_nat(&self) -> UdpNat {
+        self.udp_nat
+    }
+
+    /// Ask STUN servers, from the fast-path socket, which public address it
+    /// has. Gives our punchable UDP address even when every peer we know is on
+    /// our LAN, and with two servers on different IPs also our NAT type.
+    pub fn query_fast_stun(&mut self, servers: &[&str]) {
+        if self.config.private_mode {
+            return;
+        }
+        if let Some(fast) = self.fast.as_mut() {
+            for server in servers {
+                fast.stun(server);
+            }
+        }
+    }
+
+    /// Record how `responder` saw our fast-path socket and re-derive our NAT
+    /// type. Observations are compared per observed IP, so a LAN peer (which
+    /// sees our LAN address and local port) is never compared with an
+    /// internet peer (which sees the NAT's public address).
+    fn note_udp_observation(&mut self, responder: &[u8], observed: &[u8]) {
+        let parse = |e: &[u8]| -> Option<std::net::SocketAddr> {
+            std::str::from_utf8(e).ok()?.parse().ok()
+        };
+        let (Some(responder), Some(observed)) = (parse(responder), parse(observed)) else {
+            return;
+        };
+        if self.udp_observations.len() >= MAX_UDP_OBSERVATIONS
+            && !self.udp_observations.contains_key(&responder.ip())
+        {
+            let Some(any) = self.udp_observations.keys().next().copied() else {
+                return;
+            };
+            self.udp_observations.remove(&any);
+        }
+        self.udp_observations
+            .insert(responder.ip(), (observed.ip(), observed.port()));
+        let mut by_ip: HashMap<std::net::IpAddr, Vec<u16>> = HashMap::new();
+        for (ip, port) in self.udp_observations.values() {
+            by_ip.entry(*ip).or_default().push(*port);
+        }
+        let mut nat = UdpNat::Unknown;
+        for ports in by_ip.values().filter(|ports| ports.len() >= 2) {
+            if ports.iter().any(|port| *port != ports[0]) {
+                nat = UdpNat::Symmetric;
+                break;
+            }
+            nat = UdpNat::Cone;
+        }
+        self.udp_nat = nat;
+    }
+
+    /// Birthday punching for pairs where exactly one side's NAT is symmetric.
+    /// The symmetric side keeps [`SPRAY_SOCKETS`] sockets sending to the cone
+    /// side's endpoint (each is a separate mapping on its NAT); the cone side
+    /// sends punches to random ports on the symmetric side's IP. When a probe
+    /// hits one of those mappings the punch arrives on that spray socket, the
+    /// answer goes back out through it, and that becomes the fast path. Two
+    /// symmetric NATs cannot be punched this way; they still need a relay.
+    fn maintain_hard_punches(&mut self, now: u64) {
+        if self.fast.is_none() || self.config.private_mode {
+            self.hard_punches.clear();
+            return;
+        }
+        let me_hard = self.udp_nat == UdpNat::Symmetric;
+        let mut targets: Vec<(PeerId, Endpoint, bool)> = Vec::new();
+        for (id, candidate) in &self.candidates {
+            let stuck = candidate.punch
+                || candidate.direct_hellos >= RELAY_HELLO_AFTER
+                || candidate.descriptor.endpoint.is_empty();
+            if stuck
+                && !self.fast_paths.contains_key(id)
+                && !candidate.descriptor.udp_endpoint.is_empty()
+            {
+                targets.push((
+                    *id,
+                    candidate.descriptor.udp_endpoint.clone(),
+                    candidate.descriptor.udp_hard,
+                ));
+            }
+        }
+        for (id, peer) in &self.peers {
+            if !self.fast_paths.contains_key(id)
+                && !self.tcp_direct.contains(id)
+                && !peer.descriptor.udp_endpoint.is_empty()
+            {
+                targets.push((*id, peer.descriptor.udp_endpoint.clone(), peer.descriptor.udp_hard));
+            }
+        }
+        let wanted: HashSet<PeerId> = targets.iter().map(|(id, _, _)| *id).collect();
+        self.hard_punches.retain(|id, _| wanted.contains(id));
+        if targets.is_empty() {
+            return;
+        }
+        let nonce = self.nonce(now, 0x5ba7);
+        let punch = self.envelope_bytes(now, Body::Punch { nonce });
+        let mut probe_budget = HARD_PROBES_PER_TICK;
+        for (id, endpoint, their_hard) in targets {
+            let spray = me_hard && !their_hard;
+            let probe = !me_hard && their_hard;
+            if !spray && !probe {
+                continue;
+            }
+            let endpoint = split_tag(&endpoint).0.to_vec();
+            let Some(target) = std::str::from_utf8(&endpoint)
+                .ok()
+                .and_then(|e| e.parse::<std::net::SocketAddr>().ok())
+            else {
+                continue;
+            };
+            let seed = self.nonce(now, u64::from_le_bytes(id.0[..8].try_into().unwrap_or([0; 8])));
+            let state = self.hard_punches.entry(id).or_insert(HardPunch {
+                window_start: 0,
+                resume_ms: 0,
+                rounds: 0,
+                last_spray_ms: 0,
+                probes: 0,
+                perm_offset: seed % PORT_SPACE,
+            });
+            if now < state.resume_ms {
+                continue;
+            }
+            if state.window_start == 0 {
+                state.window_start = now.max(1);
+            }
+            if now.saturating_sub(state.window_start) > HARD_WINDOW_MS {
+                state.rounds += 1;
+                state.window_start = 0;
+                state.probes = 0;
+                state.last_spray_ms = 0;
+                state.resume_ms = if state.rounds >= HARD_MAX_ROUNDS {
+                    u64::MAX
+                } else {
+                    now + HARD_COOLDOWN_MS
+                };
+                continue;
+            }
+            if spray {
+                if state.last_spray_ms == 0
+                    || now.saturating_sub(state.last_spray_ms) >= SPRAY_INTERVAL_MS
+                {
+                    state.last_spray_ms = now.max(1);
+                    if let Some(fast) = self.fast.as_mut() {
+                        fast.spray(&endpoint, SPRAY_SOCKETS, &punch);
+                    }
+                    self.stats.hard_sprays = self.stats.hard_sprays.saturating_add(1);
+                }
+                continue;
+            }
+            let mut ports = Vec::new();
+            while probe_budget > 0 && state.probes < HARD_MAX_PROBES {
+                let i = state.probes;
+                state.probes += 1;
+                probe_budget -= 1;
+                let port = if i < 2 * HARD_PREDICT_SPAN {
+                    let step = (i / 2 + 1) as i64;
+                    let delta = if i % 2 == 0 { step } else { -step };
+                    let port = target.port() as i64 + delta;
+                    if !(1024..=65535).contains(&port) {
+                        continue;
+                    }
+                    port as u16
+                } else {
+                    let j = (i - 2 * HARD_PREDICT_SPAN) as u64;
+                    (1024 + (state.perm_offset + j * HARD_PORT_STEP) % PORT_SPACE) as u16
+                };
+                ports.push(port);
+            }
+            for port in ports {
+                let addr = std::net::SocketAddr::new(target.ip(), port).to_string().into_bytes();
+                self.fast_transport_send(None, &addr, &punch);
+                self.stats.hard_probes = self.stats.hard_probes.saturating_add(1);
+            }
+        }
+    }
+
     /// Probe peers for our observed UDP address and open fast paths to nearby
     /// data peers. Also keeps established paths warm and expires dead ones.
     fn maintain_fast_paths(&mut self, now: u64, events: &mut Vec<NodeEvent>) {
@@ -1217,6 +2095,7 @@ impl Node {
                 self.fast_last_keepalive.remove(&id);
                 events.push(NodeEvent::FastPathLost { id });
             }
+            self.rel_fallback(id, now);
         }
 
         let gossip = self
@@ -1237,10 +2116,14 @@ impl Node {
                 })?;
                 let hub = self.is_relay_hub_endpoint(&peer.descriptor.endpoint);
                 let near = peer.distance <= gossip;
-                if !hub && !near {
+                // Without a direct TCP connection the punched path is how we
+                // reach this peer at all (or how we stop loading a relay).
+                let needs_udp = !self.tcp_direct.contains(&peer.descriptor.id);
+                if !hub && !near && !needs_udp {
                     return None;
                 }
-                let data_peer = peer.active && peer.send_tier.max(peer.recv_tier) >= Tier::LowFreq;
+                let data_peer = needs_udp
+                    || (peer.active && peer.send_tier.max(peer.recv_tier) >= Tier::LowFreq);
                 Some((peer.descriptor.id, endpoint, hub, data_peer))
             })
             .collect();
@@ -1251,19 +2134,27 @@ impl Node {
                 break;
             }
             if self.fast_paths.contains_key(&id) {
-                let due = now.saturating_sub(*self.fast_last_keepalive.get(&id).unwrap_or(&0))
-                    >= FAST_KEEPALIVE_MS;
+                let due = self
+                    .fast_last_keepalive
+                    .get(&id)
+                    .map(|last| now.saturating_sub(*last) >= FAST_KEEPALIVE_MS)
+                    .unwrap_or(true);
                 if due {
                     self.fast_last_keepalive.insert(id, now);
+                    // A probe keeps the path open like a punch, and its reply
+                    // tells us how this peer sees our socket (NAT detection).
                     let nonce = self.nonce(now, id.0[0] as u64);
-                    let bytes = self.envelope_bytes(now, Body::Punch { nonce });
+                    let bytes = self.envelope_bytes(now, Body::UdpProbe { nonce });
                     self.fast_transport_send(Some(id), &endpoint, &bytes);
                     acted += 1;
                 }
                 continue;
             }
-            let probe_due = now.saturating_sub(*self.fast_last_probe.get(&id).unwrap_or(&0))
-                >= FAST_PROBE_INTERVAL_MS;
+            let probe_due = self
+                .fast_last_probe
+                .get(&id)
+                .map(|last| now.saturating_sub(*last) >= FAST_PROBE_INTERVAL_MS)
+                .unwrap_or(true);
             if probe_due {
                 self.fast_last_probe.insert(id, now);
                 let nonce = self.nonce(now, 0x0b5e_u64 ^ id.0[0] as u64);
@@ -1272,8 +2163,11 @@ impl Node {
                 acted += 1;
             }
             if data_peer {
-                let punch_due = now.saturating_sub(*self.fast_last_punch.get(&id).unwrap_or(&0))
-                    >= FAST_PUNCH_INTERVAL_MS;
+                let punch_due = self
+                    .fast_last_punch
+                    .get(&id)
+                    .map(|last| now.saturating_sub(*last) >= FAST_PUNCH_INTERVAL_MS)
+                    .unwrap_or(true);
                 if punch_due {
                     self.fast_last_punch.insert(id, now);
                     let nonce = self.nonce(now, 0x9a11_u64 ^ id.0[0] as u64);
@@ -1462,6 +2356,14 @@ impl Node {
                 if self.seed_hello_nonces.remove(&nonce) {
                     self.relay_hub_ids.insert(from);
                 }
+                if let Some(endpoint) = self.transient_nonces.remove(&nonce) {
+                    // A Mainline-found address answered: hand it over to the
+                    // normal peer logic and forget the address.
+                    self.transient_seeds.remove(&endpoint);
+                    self.transient_nonces.retain(|_, e| *e != endpoint);
+                    self.transient_peers.insert(from);
+                    self.transient_connected += 1;
+                }
                 if accepted {
                     let descriptor =
                         descriptor_at(descriptor, observed_addr.clone(), envelope.position);
@@ -1503,9 +2405,11 @@ impl Node {
                     if descriptor.id == self.local_id() || descriptor.id == from {
                         continue;
                     }
+                    let id = descriptor.id;
                     if self.add_candidate(descriptor, now) {
                         added += 1;
                     }
+                    self.set_candidate_via(id, from);
                 }
                 if added > 0 {
                     self.queue_candidate_hellos(now);
@@ -1539,7 +2443,9 @@ impl Node {
                 let count = peers.len();
                 for descriptor in peers {
                     if descriptor.id != self.local_id() {
+                        let id = descriptor.id;
                         self.add_candidate(descriptor, now);
+                        self.set_candidate_via(id, from);
                     }
                 }
                 events.push(NodeEvent::BootstrapResult { peers: count });
@@ -1563,6 +2469,9 @@ impl Node {
                 self.locate_seen
                     .insert((origin.id, key), now + LOCATE_SEEN_MS);
                 self.locate_received += 1;
+                if !first_hop {
+                    self.learn_reverse_route(origin.id, from, now);
+                }
                 let my_distance = self.location_key ^ key;
                 let mut closer: Vec<(u64, PeerId, Endpoint)> = self
                     .peers
@@ -1605,7 +2514,12 @@ impl Node {
                     }
                 } else {
                     terminal = true;
-                    if self.add_candidate(origin, now) {
+                    let origin_id = origin.id;
+                    let added = self.add_dht_candidate(origin, now);
+                    // If the origin cannot accept our dial, ask it to dial us
+                    // back along the path the Locate came by.
+                    self.set_candidate_via(origin_id, from);
+                    if added {
                         self.locate_bootstraps += 1;
                         events.push(NodeEvent::DhtBootstrap { peer: from, key });
                         // We are the closest known peer: connect back to the
@@ -1620,6 +2534,13 @@ impl Node {
                     forwarded: forwarded_count,
                     terminal,
                 });
+            }
+            Body::Connect {
+                target,
+                requester,
+                ttl,
+            } => {
+                self.handle_connect(from, target, requester, ttl, now);
             }
             Body::FindNode { target } => {
                 let peers = self
@@ -1643,13 +2564,9 @@ impl Node {
                     if descriptor.id == self.local_id() || descriptor.id == from {
                         continue;
                     }
-                    let id = descriptor.id;
-                    self.known_keys.insert(id, key & dht::KEY_MASK);
-                    self.add_candidate(descriptor.clone(), now);
-                    if let Some(peer) = self.peers.get_mut(&id) {
-                        peer.location_key = Some(key & dht::KEY_MASK);
-                    }
-                    self.routing.upsert(id, key & dht::KEY_MASK, now);
+                    self.learn_secondhand_key(descriptor.id, key, now);
+                    self.add_dht_candidate(descriptor.clone(), now);
+                    self.set_candidate_via(descriptor.id, from);
                 }
                 if active_lookup {
                     // Iterative Kademlia step: ask newly returned contacts that
@@ -1692,7 +2609,9 @@ impl Node {
             Body::UdpProbe { .. }
             | Body::UdpProbeReply { .. }
             | Body::Punch { .. }
-            | Body::PunchAck { .. } => {}
+            | Body::PunchAck { .. }
+            | Body::Rel { .. }
+            | Body::RelAck { .. } => {}
             Body::App { payload, .. } => {
                 events.push(NodeEvent::AppReceived {
                     owner: from,
@@ -1701,7 +2620,8 @@ impl Node {
                 });
             }
             Body::Bye { reason: _ } => {
-                if self.peers.remove(&from).is_some() {
+                if let Some(peer) = self.peers.remove(&from) {
+                    self.forget_peer_paths(from, &peer.descriptor.endpoint);
                     events.push(NodeEvent::Disconnected {
                         id: from,
                         reason: "peer left",
@@ -1726,6 +2646,64 @@ impl Node {
             .filter(|endpoint| !endpoint.is_empty() && **endpoint != my)
             .cloned()
             .collect()
+    }
+
+    /// The relay to use for `target`, best first: the connected peer that
+    /// introduced it (it is connected to both of us), a configured hub (the
+    /// seed), then any connected peer that volunteers as a relay.
+    fn relay_for(&self, target: PeerId) -> Option<Endpoint> {
+        if !self.config.use_relays {
+            return None;
+        }
+        let volunteer = |id: &PeerId| -> Option<Endpoint> {
+            let peer = self.peers.get(id)?;
+            (peer.descriptor.relay
+                && *id != target
+                && !peer.descriptor.endpoint.is_empty()
+                && self.tcp_direct.contains(id))
+            .then(|| peer.descriptor.endpoint.clone())
+        };
+        if let Some(endpoint) = self
+            .candidates
+            .get(&target)
+            .and_then(|candidate| candidate.via)
+            .and_then(|via| volunteer(&via))
+        {
+            return Some(endpoint);
+        }
+        if let Some(hub) = self.relay_hubs().into_iter().next() {
+            return Some(hub);
+        }
+        self.peers
+            .values()
+            .filter(|peer| volunteer(&peer.descriptor.id).is_some())
+            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+            .map(|peer| peer.descriptor.endpoint.clone())
+    }
+
+    /// The connected peer listening at `endpoint`, if any.
+    fn peer_at(&self, endpoint: &[u8]) -> Option<PeerId> {
+        self.peers
+            .values()
+            .find(|peer| peer.descriptor.endpoint == endpoint)
+            .map(|peer| peer.descriptor.id)
+    }
+
+    /// A relay went away: stop routing through it.
+    fn forget_relay(&mut self, endpoint: &[u8]) {
+        if !endpoint.is_empty() {
+            self.relay_peers.retain(|_, hub| hub.as_slice() != endpoint);
+        }
+    }
+
+    /// Drop everything we keep about a peer that is gone.
+    fn forget_peer_paths(&mut self, id: PeerId, endpoint: &[u8]) {
+        self.relay_peers.remove(&id);
+        self.tcp_direct.remove(&id);
+        self.rel_out.remove(&id);
+        self.rel_in.remove(&id);
+        self.hard_punches.remove(&id);
+        self.forget_relay(endpoint);
     }
 
     /// Handle a `Relay` body: deliver it locally when we are the target, or
@@ -1783,6 +2761,7 @@ impl Node {
             None => return,
         };
         self.relays_this_tick += 1;
+        self.stats.relay_forwarded = self.stats.relay_forwarded.saturating_add(1);
         let bytes = self.envelope_bytes(now, Body::Relay { to, frame });
         self.outbox.push(Outgoing {
             to: Some(to),
@@ -1799,14 +2778,14 @@ impl Node {
 
     /// Queue a control message for a peer through the first configured relay hub.
     fn queue_relayed_control(&mut self, to: PeerId, body: Body, now: u64) {
-        let hub = match self.relay_hubs().first() {
-            Some(hub) => hub.clone(),
-            None => return,
+        let Some(hub) = self.relay_for(to) else {
+            return;
         };
+        let hub_id = self.peer_at(&hub);
         let inner = self.envelope_bytes(now, body);
         let outer = self.envelope_bytes(now, Body::Relay { to, frame: inner });
         self.outbox.push(Outgoing {
-            to: None,
+            to: hub_id,
             addr: hub,
             bytes: outer,
             priority: Tier::RealTime,
@@ -1857,6 +2836,8 @@ impl Node {
                 peer.descriptor.upload_radii = descriptor.upload_radii;
                 peer.descriptor.download_radii = descriptor.download_radii;
                 peer.descriptor.relay_only = descriptor.relay_only;
+                peer.descriptor.relay = descriptor.relay;
+                peer.descriptor.udp_hard = descriptor.udp_hard;
                 peer.descriptor.seq = descriptor.seq.max(peer.descriptor.seq);
                 peer.descriptor.updated_ms = descriptor.updated_ms;
                 if descriptor.relay_only {
@@ -1906,7 +2887,7 @@ impl Node {
         }
 
         if relay_only {
-            if let Some(hub) = self.relay_hubs().first().cloned() {
+            if let Some(hub) = self.relay_for(id) {
                 self.relay_peers.insert(id, hub);
             }
         }
@@ -1967,6 +2948,12 @@ impl Node {
                 // hello round-trip to refresh them.
                 last_refresh_ms: last_seen_ms,
                 bootstrap,
+                dht: false,
+                via: None,
+                last_connect_ms: 0,
+                connect_requests: 0,
+                last_udp_hello_ms: 0,
+                punch: false,
             },
         );
     }
@@ -1974,7 +2961,12 @@ impl Node {
     /// Snapshot peers and candidates for the persistent cache.
     pub fn export_peers(&self) -> Vec<KnownPeer> {
         let mut out: Vec<KnownPeer> = Vec::new();
-        for peer in self.peers.values() {
+        // Mainline-found peers are never stored: they are rediscovered.
+        for peer in self
+            .peers
+            .values()
+            .filter(|peer| !self.transient_peers.contains(&peer.descriptor.id))
+        {
             let mut descriptor = peer.descriptor.clone();
             if let Some(observed) = &peer.observed_udp {
                 descriptor.udp_endpoint = observed.clone();
@@ -1985,7 +2977,11 @@ impl Node {
                 last_seen_ms: peer.last_heard,
             });
         }
-        for candidate in self.candidates.values() {
+        for candidate in self
+            .candidates
+            .values()
+            .filter(|c| !self.transient_peers.contains(&c.descriptor.id))
+        {
             out.push(KnownPeer {
                 descriptor: candidate.descriptor.clone(),
                 last_seen_ms: candidate.last_refresh_ms,
@@ -2033,9 +3029,163 @@ impl Node {
                     last_relay_hello_ms: 0,
                     last_refresh_ms: now,
                     bootstrap,
+                    dht: false,
+                    via: None,
+                    last_connect_ms: 0,
+                    connect_requests: 0,
+                    last_udp_hello_ms: 0,
+                    punch: false,
                 },
             );
             true
+        }
+    }
+
+    /// Like `add_candidate`, but marks the candidate as a location-DHT find
+    /// so it is dialled regardless of distance. Returns true when new.
+    fn add_dht_candidate(&mut self, descriptor: PeerDescriptor, now: u64) -> bool {
+        let id = descriptor.id;
+        let added = self.add_candidate_with(descriptor, now, false);
+        if let Some(candidate) = self.candidates.get_mut(&id) {
+            candidate.dht = true;
+        }
+        added
+    }
+
+    /// Remember which connected peer introduced a candidate (latest wins).
+    fn set_candidate_via(&mut self, id: PeerId, via: PeerId) {
+        if let Some(candidate) = self.candidates.get_mut(&id) {
+            candidate.via = Some(via);
+        }
+    }
+
+    fn learn_reverse_route(&mut self, origin: PeerId, hop: PeerId, now: u64) {
+        if self.reverse_routes.len() >= MAX_REVERSE_ROUTES {
+            self.reverse_routes.retain(|_, (_, expiry)| *expiry > now);
+            if self.reverse_routes.len() >= MAX_REVERSE_ROUTES {
+                return;
+            }
+        }
+        self.reverse_routes
+            .insert(origin, (hop, now + REVERSE_ROUTE_TTL_MS));
+    }
+
+    /// Handle a connection-reversal request: dial the requester when we are
+    /// the target, otherwise pass it one hop closer to the target.
+    fn handle_connect(
+        &mut self,
+        from: PeerId,
+        target: PeerId,
+        requester: PeerDescriptor,
+        ttl: u8,
+        now: u64,
+    ) {
+        // Only from a peer we are connected to, or from the requester itself
+        // over the socket it opened to us. Bounded per tick: an answer is a
+        // TCP dial, so this must not become a dial-anything amplifier.
+        let direct = from == requester.id;
+        if self.config.private_mode
+            || requester.id == self.local_id()
+            || requester.endpoint.is_empty()
+            || self.blocked_peers.contains(&requester.id)
+            || (!direct && !self.peers.contains_key(&from))
+            || self.connects_this_tick >= MAX_CONNECTS_PER_TICK
+        {
+            return;
+        }
+        self.connects_this_tick += 1;
+        if target == self.local_id() {
+            let id = requester.id;
+            if self.peers.contains_key(&id) {
+                return;
+            }
+            self.add_candidate_with(requester, now, false);
+            if let Some(candidate) = self.candidates.get_mut(&id) {
+                // They asked for this connection, so dial whatever the distance,
+                // and right now rather than at the next retry.
+                candidate.dht = true;
+                candidate.last_hello_ms = 0;
+                // If it cannot accept TCP either, meet it over UDP.
+                candidate.punch = true;
+            }
+            self.connect_answered += 1;
+            self.queue_candidate_hellos(now);
+            return;
+        }
+        if ttl <= 1 {
+            return;
+        }
+        let next = if self.peers.contains_key(&target) {
+            Some(target)
+        } else {
+            self.reverse_routes
+                .get(&target)
+                .filter(|(hop, expiry)| *expiry > now && *hop != from && self.peers.contains_key(hop))
+                .map(|(hop, _)| *hop)
+        };
+        let Some(next) = next else {
+            return;
+        };
+        let addr = self
+            .peers
+            .get(&next)
+            .map(|peer| peer.descriptor.endpoint.clone())
+            .unwrap_or_default();
+        self.connect_forwarded += 1;
+        self.queue_control(
+            Some(next),
+            addr,
+            Body::Connect {
+                target,
+                requester,
+                ttl: ttl - 1,
+            },
+            now,
+        );
+    }
+
+    /// Connected peers we keep alive for the location DHT.
+    fn dht_keepalive_set(&self) -> Vec<PeerId> {
+        let Some(local) = self.routing.local_key() else {
+            return Vec::new();
+        };
+        let mut out: Vec<PeerId> = Vec::new();
+        let closest = self.routing.closest(local, dht::K).into_iter().map(|(id, _)| id);
+        for id in closest.chain(self.routing.bucket_heads()) {
+            if out.len() >= DHT_KEEPALIVE_MAX {
+                break;
+            }
+            if self.peers.contains_key(&id) && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Ping silent location-DHT contacts so they do not time out while
+    /// outside every distance band. Both sides refresh `last_heard`.
+    fn dht_keepalive(&mut self, now: u64) {
+        if now < self.next_dht_keepalive {
+            return;
+        }
+        self.next_dht_keepalive = now + 1_000;
+        let keep = self.dht_keepalive_set();
+        self.dht_keepalive_contacts = keep.len();
+        self.dht_last_ping.retain(|id, _| keep.contains(id));
+        for id in keep {
+            let Some(peer) = self.peers.get(&id) else {
+                continue;
+            };
+            let silent = now.saturating_sub(peer.last_heard) >= DHT_KEEPALIVE_MS;
+            let last = self.dht_last_ping.get(&id).copied().unwrap_or(0);
+            if !silent || now.saturating_sub(last) < DHT_KEEPALIVE_MS {
+                continue;
+            }
+            let endpoint = peer.descriptor.endpoint.clone();
+            let nonce = self.nonce(now, 0xd47 ^ id.0[0] as u64);
+            self.dht_last_ping.insert(id, now);
+            self.dht_keepalives += 1;
+            self.queue_control(Some(id), endpoint, Body::Ping { nonce }, now);
         }
     }
 
@@ -2182,7 +3332,7 @@ impl Node {
         }
         for id in expired {
             if let Some(peer) = self.peers.remove(&id) {
-                self.relay_peers.remove(&id);
+                self.forget_peer_paths(id, &peer.descriptor.endpoint);
                 let within_gossip = self.position.distance(Self::peer_effective_position(&peer))
                     <= self
                         .upload_radii
@@ -2243,7 +3393,6 @@ impl Node {
         let realtime = upload.realtime.max(download.realtime);
         let my = self.local_descriptor(now);
         let my_pos = self.position;
-        let hub_available = !self.relay_hubs().is_empty();
         let mut ordered: Vec<(PeerId, f32)> = self
             .candidates
             .iter()
@@ -2253,16 +3402,19 @@ impl Node {
 
         let mut sent = 0usize;
         for (id, distance) in ordered {
-            let bootstrap = self
+            let (bootstrap, dht) = self
                 .candidates
                 .get(&id)
-                .map(|candidate| candidate.bootstrap)
-                .unwrap_or(false);
-            if distance > gossip && !bootstrap {
+                .map(|candidate| (candidate.bootstrap, candidate.dht))
+                .unwrap_or((false, false));
+            // Location-DHT finds are dialled like seeds: distance does not
+            // matter for routing, and the keep-alive budget bounds them.
+            if distance > gossip && !bootstrap && !dht {
                 continue;
             }
             let mandatory = distance <= realtime;
-            if !mandatory && !bootstrap && self.peers.len() >= self.config.max_connections {
+            if !mandatory && !bootstrap && !dht && self.peers.len() >= self.config.max_connections
+            {
                 continue;
             }
             // A peer we reach through a hub needs no direct handshake at all.
@@ -2275,11 +3427,73 @@ impl Node {
             let direct_due = !self.config.private_mode
                 && !candidate.descriptor.endpoint.is_empty()
                 && now.saturating_sub(candidate.last_hello_ms) >= HELLO_RETRY_MS;
-            let relay_due = hub_available
-                && (self.config.private_mode
+            let relay_due = (self.config.private_mode
                     || candidate.direct_hellos >= RELAY_HELLO_AFTER
                     || candidate.descriptor.endpoint.is_empty())
-                && now.saturating_sub(candidate.last_relay_hello_ms) >= RELAY_HELLO_INTERVAL_MS;
+                && now.saturating_sub(candidate.last_relay_hello_ms) >= RELAY_HELLO_INTERVAL_MS
+                && self.relay_for(id).is_some();
+            // Hole punch: our TCP dials are not answered (or it asked us to
+            // reach it), so say Hello straight to its UDP endpoint. If it does
+            // the same, both NATs open and the reliable UDP channel takes over.
+            let udp_due = self.fast.is_some()
+                && !self.config.private_mode
+                && !candidate.descriptor.udp_endpoint.is_empty()
+                && (candidate.punch
+                    || candidate.direct_hellos >= RELAY_HELLO_AFTER
+                    || candidate.descriptor.endpoint.is_empty())
+                && now.saturating_sub(candidate.last_udp_hello_ms) >= FAST_PUNCH_INTERVAL_MS;
+            if udp_due {
+                // A path found by birthday punching is the only one that works.
+                let endpoint = self
+                    .fast_paths
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| candidate.descriptor.udp_endpoint.clone());
+                if let Some(candidate) = self.candidates.get_mut(&id) {
+                    candidate.last_udp_hello_ms = now.max(1);
+                }
+                self.send_udp_hello(Some(id), &endpoint, now);
+            }
+            let Some(candidate) = self.candidates.get(&id) else {
+                continue;
+            };
+            // Connection reversal: our dials are not answered, so the
+            // candidate probably cannot accept TCP. Ask it, through the peer
+            // that introduced it, to dial us. `via == id` means it reached us
+            // over a socket it opened, which is still a usable path to it.
+            let reverse_via = candidate
+                .via
+                .filter(|via| *via == id || self.peers.contains_key(via));
+            let reverse_due = !self.config.private_mode
+                && reverse_via.is_some()
+                && candidate.connect_requests < MAX_CONNECT_REQUESTS
+                && (candidate.direct_hellos >= RELAY_HELLO_AFTER
+                    || candidate.descriptor.endpoint.is_empty())
+                && now.saturating_sub(candidate.last_connect_ms) >= CONNECT_REQUEST_INTERVAL_MS;
+            if reverse_due {
+                if let (Some(via), Some(candidate)) = (reverse_via, self.candidates.get_mut(&id)) {
+                    candidate.last_connect_ms = now;
+                    candidate.connect_requests += 1;
+                    let addr = match self.peers.get(&via) {
+                        Some(peer) => peer.descriptor.endpoint.clone(),
+                        None => candidate.descriptor.endpoint.clone(),
+                    };
+                    self.connect_sent += 1;
+                    self.queue_control(
+                        Some(via),
+                        addr,
+                        Body::Connect {
+                            target: id,
+                            requester: my.clone(),
+                            ttl: CONNECT_TTL,
+                        },
+                        now,
+                    );
+                }
+            }
+            let Some(candidate) = self.candidates.get(&id) else {
+                continue;
+            };
             if !direct_due && !relay_due {
                 continue;
             }
@@ -2637,7 +3851,7 @@ impl Node {
             let hub = if let Some(hub) = self.relay_peers.get(&to) {
                 Some(hub.clone())
             } else if self.config.private_mode || out.addr.is_empty() {
-                self.relay_hubs().first().cloned()
+                self.relay_for(to)
             } else {
                 None
             };
@@ -2651,7 +3865,9 @@ impl Node {
                             frame: out.bytes.clone(),
                         },
                     );
-                    return (None, hub, outer);
+                    // Address the hub by id when we know it, so the transport
+                    // can use the connection it already has to it.
+                    return (self.peer_at(&hub), hub, outer);
                 }
             }
         }
@@ -2667,7 +3883,6 @@ impl Node {
         let mut dropped_bytes = 0usize;
         let mut dropped_msgs = 0usize;
         let mut retained: Vec<Outgoing> = Vec::new();
-        let hub_available = !self.relay_hubs().is_empty();
 
         for mut out in outbox {
             if out.reliable && now < out.next_try_ms {
@@ -2707,6 +3922,36 @@ impl Node {
                 }
                 // Fall through to the main transport if the UDP send failed.
             }
+            if let Some(to) = out.to.filter(|to| self.rel_eligible(*to)) {
+                if !out.reliable {
+                    // Lossy data that missed the fast branch (too large or
+                    // not marked fast): best effort over the punched path.
+                    let endpoint = self.fast_paths.get(&to).cloned().unwrap_or_default();
+                    let len = out.bytes.len();
+                    if len <= FAST_MAX_DATAGRAM
+                        && (charged || self.bucket.try_take(len, now))
+                        && self.fast_transport_send(Some(to), &endpoint, &out.bytes)
+                    {
+                        self.stats.bytes_sent += len as u64;
+                        self.stats.messages_sent += 1;
+                    } else {
+                        dropped_bytes += len;
+                        dropped_msgs += 1;
+                    }
+                    continue;
+                }
+                let len = out.bytes.len();
+                if self.rel_enqueue(to, out.bytes, now) {
+                    // Bytes are charged as fragments go out.
+                    if let Some(band) = out.account_band {
+                        self.upload_radii.record(band, len, now);
+                    }
+                } else {
+                    dropped_bytes += len;
+                    dropped_msgs += 1;
+                }
+                continue;
+            }
             let (dest_to, dest_addr, wire) = self.wire_for(&out);
             let len = wire.len();
             wanted += len as f32;
@@ -2731,9 +3976,8 @@ impl Node {
                     // A failed reliable send may simply mean the peer is behind
                     // NAT. After a couple of attempts let the relay take over.
                     if let Some(to) = out.to {
-                        if hub_available && !self.relay_peers.contains_key(&to) && out.attempts >= 1
-                        {
-                            if let Some(hub) = self.relay_hubs().first().cloned() {
+                        if !self.relay_peers.contains_key(&to) && out.attempts >= 1 {
+                            if let Some(hub) = self.relay_for(to) {
                                 self.relay_peers.insert(to, hub);
                             }
                         }
@@ -2761,6 +4005,7 @@ impl Node {
             }
         }
         self.outbox = retained;
+        self.pump_rel(now, events);
 
         self.last_util = wanted / budget;
         self.stats.bytes_dropped += dropped_bytes as u64;
@@ -2794,6 +4039,8 @@ impl Node {
             upload_radii: self.upload_radii.current(),
             download_radii: self.download_radii.current(),
             relay_only: private,
+            relay: self.config.relay_for_others && !private,
+            udp_hard: self.udp_nat == UdpNat::Symmetric && !private,
             seq: self.seq.wrapping_add(1),
             updated_ms: now,
         }
@@ -2829,6 +4076,15 @@ impl Node {
             fast_paths: self.fast_paths.len(),
             fast_bytes_sent: self.stats.fast_bytes_sent,
             fast_messages_sent: self.stats.fast_messages_sent,
+            rel_channels: self.rel_out.len(),
+            rel_messages_sent: self.stats.rel_messages_sent,
+            rel_messages_received: self.stats.rel_messages_received,
+            rel_retransmits: self.stats.rel_retransmits,
+            rel_failures: self.stats.rel_failures,
+            relay_forwarded: self.stats.relay_forwarded,
+            udp_nat: self.udp_nat as u8,
+            hard_sprays: self.stats.hard_sprays,
+            hard_probes: self.stats.hard_probes,
             ..NodeStats::default()
         };
         for peer in self.peers.values() {
@@ -2877,6 +4133,77 @@ mod tests {
         assert!(bucket.try_take(100, 0));
         assert!(!bucket.try_take(1, 0));
         assert!(bucket.try_take(50, 50)); // 50ms * 1 byte/ms
+    }
+
+    fn pair() -> (Node, Node) {
+        let net = crate::InMemoryNetwork::new();
+        let session = crate::session_id("keys-test");
+        let make = |n: u64, ep: &[u8], seeds: Vec<Vec<u8>>| {
+            let id = PeerId::from_u64(n);
+            let mut cfg = NodeConfig::new(session);
+            cfg.advertise_as_bootstrap = seeds.is_empty();
+            cfg.bootstrap_seeds = seeds;
+            let t = net.attach(id, session, ep.to_vec());
+            let mut node = Node::new(id, cfg, Box::new(t));
+            node.set_position(Vec3::ZERO);
+            node
+        };
+        let mut a = make(1, b"A", vec![]);
+        let mut b = make(2, b"B", vec![b"A".to_vec()]);
+        for t in (0..2000).step_by(50) {
+            a.tick(t);
+            b.tick(t);
+        }
+        assert!(a.peers.contains_key(&b.local_id()), "pair should connect");
+        (a, b)
+    }
+
+    #[test]
+    fn secondhand_keys_never_override_and_expire() {
+        let (mut a, mut b) = pair();
+        let bid = b.local_id();
+        let cid = PeerId::from_u64(3);
+        a.set_location_key(0);
+        a.set_peer_location_key(bid, Some(0x40));
+        // A third party claims B and an unknown C are elsewhere.
+        a.learn_secondhand_key(bid, 0xffff, a.now);
+        a.learn_secondhand_key(cid, 0x41, a.now);
+        assert_eq!(a.peers[&bid].location_key, Some(0x40));
+        assert_eq!(a.routing.key_of(&bid), Some(0x40));
+        assert_eq!(a.routing.key_of(&cid), Some(0x41));
+
+        // 40 s later: C's second-hand key is gone; connected B's own key stays
+        // even though it was not refreshed.
+        let start = a.now;
+        for t in (start..start + 40_000).step_by(50) {
+            a.tick(t);
+            b.tick(t);
+        }
+        assert_eq!(a.routing.key_of(&cid), None);
+        assert_eq!(a.routing.key_of(&bid), Some(0x40));
+        assert_eq!(a.dht_stats().expired_keys, 1);
+
+        // Unchanged own key: no re-bucketing work.
+        let before = a.routing.rebuild_counts();
+        a.set_location_key(0);
+        assert_eq!(a.routing.rebuild_counts(), before);
+        a.set_location_key(1);
+        assert_eq!(a.routing.rebuild_counts().1, before.1 + 1);
+    }
+
+    #[test]
+    fn disconnected_peer_key_expires() {
+        let (mut a, b) = pair();
+        let bid = b.local_id();
+        a.set_location_key(0);
+        a.set_peer_location_key(bid, Some(0x40));
+        let t0 = a.now;
+        // B goes silent: A drops the peer after its timeout, then the key.
+        for t in (t0..t0 + 60_000).step_by(50) {
+            a.tick(t);
+        }
+        assert!(!a.peers.contains_key(&bid));
+        assert_eq!(a.routing.key_of(&bid), None);
     }
 
     #[test]

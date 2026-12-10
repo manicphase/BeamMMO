@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::agent::app::{AppMsg, EntityId, PositionState, VehicleSpawn};
 use crate::agent::beam;
-use crate::agent::config::AgentConfig;
+use crate::agent::config::{AgentConfig, P2P_TCP_RANGE, P2P_UDP_RANGE};
 use crate::agent::geodesy;
 use crate::agent::nat::{self, ForwardRequest, NatReport};
 use crate::agent::peers;
@@ -30,6 +30,9 @@ use crate::node::{Node, NodeConfig, NodeEvent};
 use crate::protocol::PeerDescriptor;
 use crate::transport::{TcpTransport, UdpTransport};
 
+/// STUN servers asked from the fast-path UDP socket (different IPs, so their
+/// answers also reveal a symmetric NAT).
+const FAST_STUN_SERVERS: &[&str] = &["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 const LOCAL_PID: u8 = 0;
 /// Do not inject a new remote car within this distance of the local player.
 const SPAWN_EXCLUSION_M: f32 = 5.0;
@@ -348,6 +351,13 @@ struct Agent {
     nat_rx: Receiver<NatReport>,
     /// Mainline DHT discovery thread; dropping it stops the thread.
     bt_dht: Option<crate::mainline::Handle>,
+    /// Second Mainline announce, of the UDP fast-path port: NATed players
+    /// punch toward the addresses found there.
+    bt_dht_udp: Option<crate::mainline::Handle>,
+    /// Last relay-volunteer state written to the log.
+    relay_volunteer_logged: bool,
+    /// Next STUN query from the fast-path socket.
+    next_fast_stun: u64,
     /// Public map player census; dropping it stops the thread.
     map_census: Option<crate::mainline::CensusHandle>,
     /// Request another public port-mapping attempt.
@@ -362,6 +372,14 @@ struct Agent {
     actions: web::Actions,
     logs: web::Logs,
     public_endpoint: String,
+    /// `<external ip>:<p2p port>` once an internet peer has reached our TCP
+    /// port without a UPnP/NAT-PMP mapping (a manual port forward).
+    forwarded_endpoint: Option<String>,
+    /// Linux ufw is dropping our P2P ports (see `agent::firewall`).
+    firewall_warning: Option<String>,
+    firewall_warning_logged: Option<String>,
+    /// Local port moves after the router reported our port as taken.
+    nat_port_moves: u32,
     lan_ip: String,
     p2p_port: u16,
     fast_udp_port: u16,
@@ -374,6 +392,9 @@ struct Agent {
     max_render_cars: u32,
     next_render_rebalance: u64,
     next_world_resync: u64,
+    /// True while we have asked the game to re-announce (`Oa:`) a local car
+    /// that sends positions but whose `Os` the agent never received.
+    announce_requested: bool,
     next_position_keyframe: u64,
     next_anchor_broadcast: u64,
     next_location_announce: u64,
@@ -429,15 +450,13 @@ impl Agent {
         } else {
             PeerId::from_seed(format!("beammo-instance|{}", cfg.instance_id).as_bytes())
         };
-        let p2p_bind_addr = if cfg.private_mode {
-            // Private peers never accept direct connections; the only socket
-            // they need is the outbound one to the hub.
-            format!("127.0.0.1:{}", cfg.p2p_port)
-        } else {
-            format!("0.0.0.0:{}", cfg.p2p_port)
-        };
-        let mut transport = TcpTransport::bind(&p2p_bind_addr, peer_id)
-            .map_err(|e| format!("failed to bind P2P TCP port {}: {e}", cfg.p2p_port))?;
+        // Private peers never accept direct connections; the only socket
+        // they need is the outbound one to the hub.
+        let p2p_bind_host = if cfg.private_mode { "127.0.0.1" } else { "0.0.0.0" };
+        let mut transport = bind_in_range(cfg.p2p_port, P2P_TCP_RANGE, |port| {
+            TcpTransport::bind(&format!("{p2p_bind_host}:{port}"), peer_id)
+        })
+        .map_err(|e| format!("failed to bind P2P TCP port {}: {e}", cfg.p2p_port))?;
         let p2p_port = transport.local_addr().map_err(|e| e.to_string())?.port();
         let lan_ip = guess_local_ip();
         let public_endpoint = if cfg.private_mode {
@@ -490,6 +509,7 @@ impl Agent {
         // A host forwards relayed frames for NATed joiners. Every non-host uses
         // its seed (plus any --relay endpoints) as its relay path.
         node_config.relay_for_others = cfg.host || cfg.seed_only;
+        node_config.use_relays = !cfg.no_relay;
         node_config.relay_via = cfg
             .relay_endpoints()
             .into_iter()
@@ -505,7 +525,9 @@ impl Agent {
 
         let mut fast_udp_port = 0u16;
         if cfg.punch && !cfg.private_mode {
-            match UdpTransport::bind(&format!("0.0.0.0:{}", cfg.p2p_udp_port), peer_id) {
+            match bind_in_range(cfg.p2p_udp_port, P2P_UDP_RANGE, |port| {
+                UdpTransport::bind(&format!("0.0.0.0:{port}"), peer_id)
+            }) {
                 Ok(mut udp) => {
                     fast_udp_port = udp.local_addr().map(|a| a.port()).unwrap_or(0);
                     // Bind to all interfaces but advertise a reachable address;
@@ -889,6 +911,9 @@ impl Agent {
             connection: None,
             nat_rx,
             bt_dht,
+            bt_dht_udp: None,
+            relay_volunteer_logged: false,
+            next_fast_stun: 0,
             map_census,
             nat_cmd_tx,
             nat_pending,
@@ -900,6 +925,10 @@ impl Agent {
             actions,
             logs,
             public_endpoint,
+            forwarded_endpoint: None,
+            firewall_warning: None,
+            firewall_warning_logged: None,
+            nat_port_moves: 0,
             lan_ip,
             p2p_port,
             fast_udp_port,
@@ -912,6 +941,7 @@ impl Agent {
             max_render_cars,
             next_render_rebalance: 0,
             next_world_resync: 0,
+            announce_requested: false,
             next_position_keyframe: 0,
             next_anchor_broadcast: 0,
             next_location_announce: 0,
@@ -993,6 +1023,7 @@ impl Agent {
         dashboard.version = env!("CARGO_PKG_VERSION").to_string();
         dashboard.uptime_ms = self.now;
         dashboard.stats = self.node.stats();
+        dashboard.relaying = self.node.relaying_for_others();
         dashboard.upload_radii = self.node.upload_radii();
         dashboard.download_radii = self.node.download_radii();
         dashboard.upload_bps = self.node.upload_bps();
@@ -1007,7 +1038,7 @@ impl Agent {
         dashboard.max_render_cars = self.max_render_cars;
         dashboard.rendered_cars = self.rendered_cars() as u32;
         dashboard.auto_render = self.cfg.auto_render;
-        dashboard.bt_dht = self.cfg.bt_dht;
+        dashboard.bt_dht = self.bt_dht.is_some();
         dashboard.render_target_ups = self.cfg.render_target_ups;
         dashboard.render_target_fps = self.cfg.render_target_fps;
         dashboard.simplify_remote_vehicles = self.cfg.simplify_remote_vehicles;
@@ -1063,6 +1094,17 @@ impl Agent {
             self.beammp_state.clone()
         };
         dashboard.public_endpoint = self.public_endpoint.clone();
+        // The advertised TCP address changes after UPnP/NAT-PMP, a detected
+        // manual forward or a swarm swap; show the one peers are given.
+        if !self.public_endpoint.is_empty() {
+            dashboard.p2p_endpoint = self.public_endpoint.clone();
+        }
+        dashboard.firewall_warning = if self.node.public_inbound_seen() {
+            // Someone on the internet reached us: the firewall lets it through.
+            String::new()
+        } else {
+            self.firewall_warning.clone().unwrap_or_default()
+        };
         dashboard.p2p_udp_endpoint =
             String::from_utf8_lossy(self.node.fast_public_endpoint()).to_string();
         let nat = self
@@ -1080,7 +1122,11 @@ impl Agent {
         };
         let udp = String::from_utf8_lossy(self.node.fast_public_endpoint()).to_string();
         let hosting = self.node.hosting();
-        let internet = !private && (self.explicit_public || nat.tcp_external_port.is_some());
+        let internet = !private
+            && (self.explicit_public
+                || nat.tcp_external_port.is_some()
+                || self.forwarded_endpoint.is_some()
+                || self.node.public_inbound_seen());
         let seed = tcp.clone();
         let command = if private || seed.is_empty() {
             String::new()
@@ -1134,6 +1180,11 @@ impl Agent {
             forwarded: dht_stats.forwarded,
             bootstraps: dht_stats.bootstraps,
             duplicates: dht_stats.duplicates,
+            expired_keys: dht_stats.expired_keys,
+            full_rebuilds: dht_stats.full_rebuilds,
+            partial_rebuilds: dht_stats.partial_rebuilds,
+            keepalive_contacts: dht_stats.keepalive_contacts,
+            keepalives: dht_stats.keepalives,
             last_announce_age_ms: if dht_stats.last_announce_ms == 0 {
                 0
             } else {
@@ -1144,6 +1195,9 @@ impl Agent {
             contacts: dht_stats.contacts,
             findnode_sent: dht_stats.findnode_sent,
             findnode_received: dht_stats.findnode_received,
+            connect_sent: dht_stats.connect_sent,
+            connect_forwarded: dht_stats.connect_forwarded,
+            connect_answered: dht_stats.connect_answered,
             mainline_nodes: mainline.nodes,
             mainline_queries: mainline.queries,
             mainline_responses: mainline.responses,
@@ -1157,6 +1211,9 @@ impl Agent {
             mainline_stored: mainline.stored,
             mainline_external_ip: mainline.external_ip.clone(),
             mainline_announce_port: mainline.announce_port,
+            mainline_pending: self.node.transient_seed_count(),
+            mainline_answered: self.node.transient_seed_stats().0,
+            mainline_dropped: self.node.transient_seed_stats().1,
             mainline_last_cycle_age_ms: if mainline.last_cycle_epoch_ms == 0 {
                 0
             } else {
@@ -1277,8 +1334,19 @@ impl Agent {
                 .map(|h| h.rx.try_iter().collect())
                 .unwrap_or_default();
             for addr in found {
+                // Temporary: a few dial attempts, never stored or used as relay.
                 self.log(format!("Mainline DHT peer {addr}"));
-                self.node.add_bootstrap_seed(addr.to_string().into_bytes());
+                self.node.add_transient_seed(addr.to_string().into_bytes());
+            }
+            let found_udp: Vec<std::net::SocketAddr> = self
+                .bt_dht_udp
+                .as_ref()
+                .map(|h| h.rx.try_iter().collect())
+                .unwrap_or_default();
+            for addr in found_udp {
+                // Both NATed: punch a UDP path for a few seconds.
+                self.log(format!("Mainline DHT UDP peer {addr}"));
+                self.node.add_transient_punch(addr.to_string().into_bytes());
             }
             self.poll_beammp();
             if self.cfg.ai_traffic
@@ -1320,13 +1388,13 @@ impl Agent {
                     // Locate is a flood-limited routing hint: send it only
                     // when we enter another quarter-cell (the neighbour set
                     // changes), plus a slow refresh for late joiners.
-                    // Search scale: smallest area holding >= 8 known players.
+                    // Search scale: smallest area holding at least
+                    // max(max cars to render, 8) known players. A render cap
+                    // of 0 (unlimited) uses the minimum.
                     let known = self.node.known_location_keys();
-                    let level = crate::dht::neighbour_level(
-                        key,
-                        &known,
-                        crate::dht::NEIGHBOUR_TARGET,
-                    );
+                    let target = (self.max_render_cars as usize)
+                        .max(crate::dht::MIN_NEIGHBOUR_TARGET);
+                    let level = crate::dht::neighbour_level(key, &known, target);
                     let quadrant = (level, crate::dht::cell_quadrant(key, level));
                     if self.locate_quadrant != Some(quadrant) || self.now >= self.next_locate_refresh {
                         let neighbours = crate::dht::corner_neighbour_keys(key, level);
@@ -1338,7 +1406,7 @@ impl Agent {
                                 crate::dht::base_cell_m(key, self.local_anchor.is_some());
                             let scale = (1u64 << level) as f64;
                             self.log(format!(
-                                "DHT announce {b64} level={level} (cell {:.0}x{:.0} m, {} known player(s)) -> {sent} Locate(s), {} neighbour cell(s)",
+                                "DHT announce {b64} level={level} (cell {:.2}x{:.2} m, target {target} of {} known player(s)) -> {sent} Locate(s), {} neighbour cell(s)",
                                 cx * scale,
                                 cy * scale,
                                 known.len(),
@@ -1351,6 +1419,21 @@ impl Agent {
             }
             if self.now >= self.next_world_resync {
                 self.next_world_resync = self.now + 5_000;
+                self.request_missing_local_spawns();
+                self.detect_forwarded_port();
+                self.check_host_firewall();
+                self.update_relay_volunteer();
+                self.ensure_udp_dht();
+                if self.cfg.stun
+                    && self.cfg.punch
+                    && !self.cfg.private_mode
+                    && self.now >= self.next_fast_stun
+                {
+                    // Two servers on different IPs: our public UDP address and
+                    // whether our NAT is cone or symmetric.
+                    self.next_fast_stun = self.now + 60_000;
+                    self.node.query_fast_stun(FAST_STUN_SERVERS);
+                }
                 if !self.local_spawns.is_empty() {
                     let peers: Vec<PeerId> = self
                         .node
@@ -1555,17 +1638,6 @@ impl Agent {
                 }
                 web::DashboardAction::LaunchBeamMp => {
                     self.launch_beammp();
-                }
-                web::DashboardAction::SetBtDht(enabled) => {
-                    self.cfg.bt_dht = enabled;
-                    if let Err(error) = self.cfg.save() {
-                        self.log(format!("could not save config: {error}"));
-                    }
-                    self.log(format!(
-                        "Mainline DHT {}; restarting",
-                        if enabled { "enabled" } else { "disabled" }
-                    ));
-                    self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
                 }
                 web::DashboardAction::RefreshMaps => {
                     if let Some(handle) = &self.map_census {
@@ -1810,6 +1882,13 @@ impl Agent {
 
     fn apply_nat_report(&mut self, report: NatReport) {
         self.nat_pending = false;
+        if (report.tcp_conflict || report.udp_conflict)
+            && self.move_conflicting_ports(report.tcp_conflict, report.udp_conflict)
+        {
+            // Map the new ports (external = internal) before using the report.
+            self.request_port_mapping_after_swap();
+            return;
+        }
         let summary = match (report.external_tcp(), report.external_udp()) {
             (Some(tcp), Some(udp)) => format!("TCP {tcp}, UDP {udp} via {}", report.method),
             (Some(tcp), None) => format!("TCP {tcp} via {}", report.method),
@@ -2015,17 +2094,16 @@ impl Agent {
                     self.local_position_seq.clear();
                     // Never restart the whole agent while the player is in
                     // the game: that closes the game-facing socket and is the
-                    // reconnect failure seen on map changes. The configured key
-                    // updates immediately; the P2P swarm is switched on the
-                    // next deliberate agent restart.
-                    self.log(format!(
-                        "map changed; session {} will apply on next agent restart",
-                        self.cfg.server_key()
-                    ));
+                    // reconnect failure seen on map changes. The swarm is
+                    // swapped in-process below.
                 } else {
                     web::push_log(&self.logs, format!("live game map: {map}"));
                 }
-                if old_name != "map" && new_name != old_name {
+                // Swap on every map change, including the first map of a run:
+                // the agent starts with no map (swarm `map_<key>`), and must
+                // join `<map>_<key>` so it meets players (and hubs) on that
+                // map only. swap_swarm keeps the P2P port and public endpoint.
+                if new_name != old_name {
                     self.remotes.clear();
                     self.pending_positions.clear();
                     self.local_spawns.clear();
@@ -2067,8 +2145,257 @@ impl Agent {
     fn restart_bt_dht(&mut self, session: u64) {
         // Dropping the old handle stops its thread.
         self.bt_dht = None;
+        // The UDP announce restarts on the next 5 s tick with the new session.
+        self.bt_dht_udp = None;
         if self.cfg.bt_dht && !self.cfg.private_mode {
             self.bt_dht = Some(crate::mainline::spawn(session, self.mainline_port()));
+        }
+    }
+
+    /// Public TCP endpoint for a swapped swarm. Keep what other players can
+    /// actually dial: an explicit `--public-p2p-endpoint`, or the NAT-mapped
+    /// address while the TCP port is unchanged. The LAN address is the last
+    /// resort (it used to be the only choice, which hid internet players
+    /// after a map change).
+    fn swap_public_endpoint(&self, p2p_port: u16, previous_port: u16) -> String {
+        if let Some(endpoint) = self.cfg.public_p2p_endpoint.clone() {
+            return match endpoint.strip_suffix(":0") {
+                Some(host) => format!("{host}:{p2p_port}"),
+                None => endpoint,
+            };
+        }
+        if p2p_port == previous_port {
+            if let Some(tcp) = self.shared.nat.lock().ok().and_then(|nat| nat.external_tcp()) {
+                return tcp;
+            }
+            if let Some(forwarded) = &self.forwarded_endpoint {
+                return forwarded.clone();
+            }
+        }
+        format!("{}:{}", self.lan_ip, p2p_port)
+    }
+
+    /// The swap binds a new UDP fast-path port (and maybe a new TCP port):
+    /// ask the NAT worker to map them, as at startup.
+    fn request_port_mapping_after_swap(&mut self) {
+        let attempted = self
+            .shared
+            .nat
+            .lock()
+            .map(|nat| nat.attempted)
+            .unwrap_or(false);
+        if self.cfg.private_mode
+            || self.cfg.public_p2p_endpoint.is_some()
+            || (self.cfg.no_port_forward && !attempted)
+        {
+            return;
+        }
+        let Ok(lan_ip) = self.lan_ip.parse() else {
+            return;
+        };
+        let request = ForwardRequest {
+            lan_ip,
+            tcp_port: self.p2p_port,
+            udp_port: (self.fast_udp_port > 0).then_some(self.fast_udp_port),
+            upnp: self.cfg.upnp,
+            natpmp: self.cfg.natpmp,
+            stun: self.cfg.stun,
+        };
+        if self.nat_cmd_tx.send(request).is_ok() {
+            self.nat_pending = true;
+        }
+    }
+
+    /// The router has our port mapped to another machine on the LAN (two
+    /// players behind one router on the default port). External and internal
+    /// ports must match, so bind the next free port in the firewall range,
+    /// swap the socket in place and let the caller request a new mapping.
+    fn move_conflicting_ports(&mut self, tcp: bool, udp: bool) -> bool {
+        const MAX_NAT_PORT_MOVES: u32 = 16;
+        if self.nat_port_moves >= MAX_NAT_PORT_MOVES
+            || self.cfg.private_mode
+            || self.cfg.public_p2p_endpoint.is_some()
+        {
+            return false;
+        }
+        self.nat_port_moves += 1;
+        let peer_id = self.node.local_id();
+        let mut moved = false;
+        if tcp {
+            let from = self.p2p_port;
+            if let Some(mut transport) = bind_next_in_range(from, P2P_TCP_RANGE, |port| {
+                TcpTransport::bind(&format!("0.0.0.0:{port}"), peer_id)
+            }) {
+                let port = transport.local_addr().map(|a| a.port()).unwrap_or(0);
+                let endpoint = format!("{}:{port}", self.lan_ip);
+                transport.set_public_endpoint(endpoint.clone().into_bytes());
+                self.node.replace_transport(Box::new(transport));
+                self.node.set_advertised_endpoint(endpoint.clone());
+                self.p2p_port = port;
+                self.public_endpoint = endpoint;
+                self.forwarded_endpoint = None;
+                if let Some(h) = &self.bt_dht {
+                    h.set_announce_port(port);
+                }
+                self.log(format!(
+                    "router maps TCP {from} to another machine: moved to TCP {port}"
+                ));
+                moved = true;
+            }
+        }
+        if udp && self.fast_udp_port > 0 {
+            let from = self.fast_udp_port;
+            if let Some(mut udp) = bind_next_in_range(from, P2P_UDP_RANGE, |port| {
+                UdpTransport::bind(&format!("0.0.0.0:{port}"), peer_id)
+            }) {
+                let port = udp.local_addr().map(|a| a.port()).unwrap_or(0);
+                udp.set_public_endpoint(format!("{}:{port}", self.lan_ip).into_bytes());
+                self.node.attach_fast_transport(Box::new(udp));
+                self.fast_udp_port = port;
+                self.log(format!(
+                    "router maps UDP {from} to another machine: moved to UDP {port}"
+                ));
+                moved = true;
+            }
+        }
+        if moved {
+            if let Ok(mut dashboard) = self.dashboard.lock() {
+                dashboard.p2p_endpoint = self.public_endpoint.clone();
+                dashboard.p2p_udp_port = self.fast_udp_port;
+            }
+            self.check_host_firewall();
+        }
+        moved
+    }
+
+    /// Linux: warn (dashboard + log) when ufw will drop our bound P2P ports.
+    fn check_host_firewall(&mut self) {
+        if self.cfg.private_mode {
+            self.firewall_warning = None;
+            return;
+        }
+        let udp = (self.fast_udp_port > 0).then_some(self.fast_udp_port);
+        self.firewall_warning = crate::agent::firewall::ufw_warning(self.p2p_port, udp);
+        if self.firewall_warning != self.firewall_warning_logged {
+            if let Some(warning) = &self.firewall_warning {
+                println!("[firewall] {warning}");
+                self.log(format!("firewall: {warning}"));
+            }
+            self.firewall_warning_logged = self.firewall_warning.clone();
+        }
+    }
+
+    /// Without a UPnP/NAT-PMP mapping we advertise our LAN address, which
+    /// only LAN peers can dial. Once a peer on a public address has connected
+    /// to our TCP port (Mainline peers dial `<external ip>:<p2p port>`), the
+    /// port is evidently forwarded: advertise the public address instead, so
+    /// peers that learn about us through gossip, Locate or a `Connect`
+    /// request can dial us too. This is what lets a pair play when only one
+    /// side has its TCP port open.
+    fn detect_forwarded_port(&mut self) {
+        if self.forwarded_endpoint.is_some()
+            || self.cfg.private_mode
+            || self.cfg.public_p2p_endpoint.is_some()
+            || !self.node.public_inbound_seen()
+        {
+            return;
+        }
+        let advertised_public = self
+            .public_endpoint
+            .rsplit_once(':')
+            .and_then(|(host, _)| host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+            .is_some_and(crate::transport::is_public_ip);
+        if advertised_public {
+            return;
+        }
+        let nat_ip = self.shared.nat.lock().ok().and_then(|nat| nat.external_ip.clone());
+        let mainline_ip = self
+            .bt_dht
+            .as_ref()
+            .and_then(|h| h.stats.lock().ok().map(|stats| stats.external_ip.clone()))
+            .filter(|ip| !ip.is_empty());
+        let Some(ip) = nat_ip.or(mainline_ip) else {
+            return;
+        };
+        let Ok(parsed) = ip.parse::<std::net::IpAddr>() else {
+            return;
+        };
+        if !crate::transport::is_public_ip(parsed) {
+            return;
+        }
+        let endpoint = match parsed {
+            std::net::IpAddr::V6(_) => format!("[{ip}]:{}", self.p2p_port),
+            std::net::IpAddr::V4(_) => format!("{ip}:{}", self.p2p_port),
+        };
+        self.log(format!(
+            "TCP port {} is reachable from the internet (manual forward): advertising {endpoint}",
+            self.p2p_port
+        ));
+        self.node.set_advertised_endpoint(endpoint.clone());
+        self.public_endpoint = endpoint.clone();
+        self.forwarded_endpoint = Some(endpoint);
+        if let Ok(mut dashboard) = self.dashboard.lock() {
+            dashboard.p2p_endpoint = self.public_endpoint.clone();
+        }
+    }
+
+    /// True when other players can open a TCP connection to us from the
+    /// internet: an explicit public endpoint, a UPnP/NAT-PMP mapping, a
+    /// detected manual forward, or an internet peer that already connected.
+    fn reachable_from_internet(&self) -> bool {
+        if self.cfg.private_mode {
+            return false;
+        }
+        let mapped = self
+            .shared
+            .nat
+            .lock()
+            .map(|nat| nat.tcp_external_port.is_some())
+            .unwrap_or(false);
+        self.explicit_public
+            || mapped
+            || self.forwarded_endpoint.is_some()
+            || self.node.public_inbound_seen()
+    }
+
+    /// Reachable players relay for players who cannot reach each other.
+    fn update_relay_volunteer(&mut self) {
+        let volunteer = self.cfg.volunteer_relay
+            && !self.cfg.no_relay
+            && !self.cfg.private_mode
+            && self.reachable_from_internet();
+        let relay = self.cfg.host || self.cfg.seed_only || volunteer;
+        self.node.set_relay_for_others(relay);
+        if volunteer != self.relay_volunteer_logged {
+            self.relay_volunteer_logged = volunteer;
+            self.log(if volunteer {
+                "relay: our TCP port is reachable, relaying for NATed players"
+            } else {
+                "relay: no longer relaying (TCP port not reachable)"
+            });
+        }
+    }
+
+    /// UDP port other players should punch toward: the observed/mapped public
+    /// UDP endpoint when known, else our local fast-path port.
+    fn udp_announce_port(&self) -> u16 {
+        let public = String::from_utf8_lossy(self.node.fast_public_endpoint()).to_string();
+        Self::endpoint_port(&public).unwrap_or(self.fast_udp_port)
+    }
+
+    fn ensure_udp_dht(&mut self) {
+        if !self.cfg.bt_dht || self.cfg.private_mode || !self.cfg.punch || self.fast_udp_port == 0
+        {
+            self.bt_dht_udp = None;
+            return;
+        }
+        let port = self.udp_announce_port();
+        match &self.bt_dht_udp {
+            Some(handle) => handle.set_announce_port(port),
+            None => {
+                let session = self.node.config().session;
+                self.bt_dht_udp = Some(crate::mainline::spawn_udp(session, port));
+            }
         }
     }
 
@@ -2105,21 +2432,21 @@ impl Agent {
         let dummy = Node::new(peer_id, NodeConfig::new(0), Box::new(dummy_transport));
         let old_node = std::mem::replace(&mut self.node, dummy);
         drop(old_node);
-        let bind = if private {
-            format!("127.0.0.1:{previous_port}")
-        } else {
-            format!("0.0.0.0:{previous_port}")
-        };
-        let mut transport = match TcpTransport::bind(&bind, peer_id) {
+        let bind_host = if private { "127.0.0.1" } else { "0.0.0.0" };
+        // Same port as before; if it was taken meanwhile, another port in the
+        // firewall-allowed range, and only then any port.
+        let mut transport = match bind_in_range(previous_port, P2P_TCP_RANGE, |port| {
+            TcpTransport::bind(&format!("{bind_host}:{port}"), peer_id)
+        }) {
             Ok(transport) => transport,
-            Err(_) => TcpTransport::bind("0.0.0.0:0", peer_id)
+            Err(_) => TcpTransport::bind(&format!("{bind_host}:0"), peer_id)
                 .map_err(|e| format!("new swarm TCP bind: {e}"))?,
         };
         let p2p_port = transport.local_addr().map_err(|e| e.to_string())?.port();
         let public = if private {
             String::new()
         } else {
-            format!("{}:{}", self.lan_ip, p2p_port)
+            self.swap_public_endpoint(p2p_port, previous_port)
         };
         transport.set_public_endpoint(public.clone().into_bytes());
         let session = session_id(&self.cfg.server_key());
@@ -2139,6 +2466,7 @@ impl Agent {
             .into_iter()
             .collect();
         nc.relay_for_others = self.cfg.host || self.cfg.seed_only;
+        nc.use_relays = !self.cfg.no_relay;
         nc.relay_via = self
             .cfg
             .relay_endpoints()
@@ -2153,12 +2481,27 @@ impl Agent {
         }
         let mut fast_udp_port = 0u16;
         if self.cfg.punch && !private {
-            if let Ok(mut udp) = UdpTransport::bind("0.0.0.0:0", peer_id) {
+            // Keep the UDP port too (the old socket was dropped with the old
+            // node): a random port would fall outside the ufw rule and the
+            // router mapping.
+            let wanted_udp = if self.fast_udp_port > 0 {
+                self.fast_udp_port
+            } else {
+                self.cfg.p2p_udp_port
+            };
+            let udp = bind_in_range(wanted_udp, P2P_UDP_RANGE, |port| {
+                UdpTransport::bind(&format!("0.0.0.0:{port}"), peer_id)
+            })
+            .or_else(|_| UdpTransport::bind("0.0.0.0:0", peer_id));
+            if let Ok(mut udp) = udp {
                 fast_udp_port = udp.local_addr().map(|a| a.port()).unwrap_or(0);
                 let advertised = format!("{}:{}", self.lan_ip, fast_udp_port);
                 udp.set_public_endpoint(advertised.into_bytes());
                 node.attach_fast_transport(Box::new(udp));
             }
+        }
+        if !public.is_empty() {
+            node.set_advertised_endpoint(public.clone());
         }
         self.node = node;
         self.locate_quadrant = None;
@@ -2180,6 +2523,8 @@ impl Agent {
         self.traffic_count = 0;
         self.traffic_record_path.clear();
         send_game_text(&self.shared, "BMMStats:0,0,0,0,0,0");
+        self.request_port_mapping_after_swap();
+        self.check_host_firewall();
         self.log(format!(
             "swarm switched to {} on TCP {} / UDP {}",
             self.cfg.server_key(),
@@ -2445,6 +2790,7 @@ impl Agent {
     /// flags suppress the replay, while stale local entities can be mistaken
     /// for a second player's vehicle.
     fn reset_game_session(&mut self) {
+        self.announce_requested = false;
         self.local_spawns.clear();
         self.local_positions.clear();
         self.local_position_seq.clear();
@@ -3382,9 +3728,9 @@ impl Agent {
     fn location_key_from_local(x: f32, y: f32) -> u64 {
         let offset = (1u64 << 31) as f64;
         let max = ((1u64 << 32) - 1) as f64;
-        let cx = ((x as f64 / 10.0).floor() + offset).clamp(0.0, max) as u32;
+        let cx = ((x as f64 / crate::dht::LOCAL_CELL_M).floor() + offset).clamp(0.0, max) as u32;
         // BeamNG +y is north; invert so north remains quadtree bit 0.
-        let cy = ((-y as f64 / 10.0).floor() + offset).clamp(0.0, max) as u32;
+        let cy = ((-y as f64 / crate::dht::LOCAL_CELL_M).floor() + offset).clamp(0.0, max) as u32;
         Self::location_key_cells(cx, cy)
     }
 
@@ -3792,6 +4138,47 @@ impl Agent {
         );
     }
 
+    /// Local cars that send `Zp` positions but have no `Os` spawn record.
+    /// Peers can track them but never render them, because the snapshot
+    /// carries no car config. This happens whenever the game's `Os` reached
+    /// the agent before a reset that cleared `local_spawns` (BMMap arrives up
+    /// to 2 s after the new map's car spawned), or was sent while no launcher
+    /// was connected.
+    fn missing_local_spawns(&self) -> Vec<u16> {
+        let mut vids: Vec<u16> = self
+            .local_positions
+            .keys()
+            .filter(|vid| !self.traffic_vids.contains(vid) && !self.local_spawns.contains_key(vid))
+            .copied()
+            .collect();
+        vids.sort_unstable();
+        vids
+    }
+
+    /// Ask the game to re-send `Os` for its local cars (`Oa:`, handled by
+    /// MPVehicleGE in beammo-native.zip) while any is missing. Runs on the
+    /// 5 s world-resync tick, so a dropped request is simply repeated.
+    fn request_missing_local_spawns(&mut self) {
+        if !self.ready {
+            return;
+        }
+        let missing = self.missing_local_spawns();
+        if missing.is_empty() {
+            if self.announce_requested {
+                self.announce_requested = false;
+                self.log("local car spawn re-announced by the game");
+            }
+            return;
+        }
+        if !self.announce_requested {
+            self.announce_requested = true;
+            self.log(format!(
+                "local car(s) {missing:?} send positions but no spawn: asking the game to re-announce"
+            ));
+        }
+        send_game_text(&self.shared, "Oa:");
+    }
+
     fn build_snapshot(&self) -> Vec<u8> {
         let mut spawns: Vec<VehicleSpawn> = self
             .local_spawns
@@ -4106,6 +4493,51 @@ fn send_game_bytes(shared: &Shared, data: &[u8]) {
             *guard = None;
         }
     }
+}
+
+/// Bind `port`; if that fails and it lies inside `range`, try the rest of the
+/// range in order (wrapping). A second agent on the same machine then still
+/// lands on a port the firewall rule and README cover. Port 0 and ports
+/// outside the range are tried as given only.
+fn bind_in_range<T>(
+    port: u16,
+    range: (u16, u16),
+    mut bind: impl FnMut(u16) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let first = match bind(port) {
+        Ok(bound) => return Ok(bound),
+        Err(error) => error,
+    };
+    if port == 0 || port < range.0 || port > range.1 {
+        return Err(first);
+    }
+    let span = u32::from(range.1 - range.0) + 1;
+    for step in 1..span {
+        let candidate = range.0 + ((u32::from(port - range.0) + step) % span) as u16;
+        if let Ok(bound) = bind(candidate) {
+            return Ok(bound);
+        }
+    }
+    Err(first)
+}
+
+/// Bind the next free port after `current` in `range` (wrapping, never
+/// `current` itself), or the start of the range when `current` lies outside.
+fn bind_next_in_range<T>(
+    current: u16,
+    range: (u16, u16),
+    mut bind: impl FnMut(u16) -> std::io::Result<T>,
+) -> Option<T> {
+    let span = u32::from(range.1 - range.0) + 1;
+    let start = if (range.0..=range.1).contains(&current) {
+        u32::from(current - range.0) + 1
+    } else {
+        0
+    };
+    (0..span)
+        .map(|step| range.0 + ((start + step) % span) as u16)
+        .filter(|port| *port != current)
+        .find_map(|port| bind(port).ok())
 }
 
 fn send_game_text(shared: &Shared, text: &str) {
@@ -4528,4 +4960,65 @@ fn activate_native_mod(
     mods.insert("beammo-native".to_string(), entry);
     let serialized = serde_json::to_string_pretty(&root).map_err(|error| error.to_string())?;
     std::fs::write(&db_path, serialized).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::{bind_in_range, bind_next_in_range};
+    use std::io;
+
+    fn busy(taken: &[u16]) -> impl FnMut(u16) -> io::Result<u16> + '_ {
+        move |port| {
+            if taken.contains(&port) {
+                Err(io::Error::new(io::ErrorKind::AddrInUse, "busy"))
+            } else {
+                Ok(port)
+            }
+        }
+    }
+
+    #[test]
+    fn busy_default_port_falls_back_inside_the_firewall_range() {
+        let range = (41200, 41299);
+        assert_eq!(bind_in_range(41255, range, busy(&[])).unwrap(), 41255);
+        assert_eq!(bind_in_range(41255, range, busy(&[41255, 41256])).unwrap(), 41257);
+        // Wraps to the start of the range.
+        assert_eq!(bind_in_range(41299, range, busy(&[41299])).unwrap(), 41200);
+        // Ports outside the range, and port 0, are never moved.
+        assert!(bind_in_range(50000, range, busy(&[50000])).is_err());
+        assert_eq!(bind_in_range(0, range, busy(&[])).unwrap(), 0);
+    }
+
+    #[test]
+    fn conflict_moves_to_the_next_port_never_the_same_one() {
+        let range = (41200, 41299);
+        assert_eq!(bind_next_in_range(41255, range, busy(&[])), Some(41256));
+        assert_eq!(bind_next_in_range(41299, range, busy(&[])), Some(41200));
+        assert_eq!(bind_next_in_range(41255, range, busy(&[41256, 41257])), Some(41258));
+        // From outside the range, start at its first port.
+        assert_eq!(bind_next_in_range(63377, range, busy(&[])), Some(41200));
+        let all: Vec<u16> = (41200..=41299).collect();
+        assert_eq!(bind_next_in_range(41255, range, busy(&all)), None);
+    }
+}
+
+#[cfg(test)]
+mod location_key_tests {
+    use super::Agent;
+    use crate::dht::split_key;
+
+    #[test]
+    fn standard_map_cells_are_one_centimetre() {
+        let (x0, y0) = split_key(Agent::location_key_from_local(0.0, 0.0));
+        // 1 cm east is the next cell; 0.5 cm is still the same cell.
+        assert_eq!(split_key(Agent::location_key_from_local(0.005, 0.0)).0, x0);
+        assert_eq!(split_key(Agent::location_key_from_local(0.0101, 0.0)).0, x0 + 1);
+        // 1 m north is 100 cells toward the low (north) half.
+        assert_eq!(split_key(Agent::location_key_from_local(0.0, 1.0)).1, y0 - 100);
+        // A 10 km map edge is a million cells out, far inside the 32-bit range.
+        assert_eq!(
+            split_key(Agent::location_key_from_local(-10_000.0, 0.0)).0,
+            x0 - 1_000_000
+        );
+    }
 }

@@ -27,6 +27,11 @@ pub struct NatReport {
     pub tcp_external_port: Option<u16>,
     pub udp_external_port: Option<u16>,
     pub detail: String,
+    /// The router has our TCP/UDP port mapped to another machine (or would
+    /// only give us a different external port). External and internal ports
+    /// must match, so the agent moves to another local port and asks again.
+    pub tcp_conflict: bool,
+    pub udp_conflict: bool,
 }
 
 impl NatReport {
@@ -73,12 +78,16 @@ pub fn forward(request: &ForwardRequest) -> NatReport {
                 }
                 report.method = "natpmp".to_string();
                 report.detail = format!("NAT-PMP via {gateway}");
-                if let Some(port) = natpmp_map(*gateway, 2, request.tcp_port, 7_200) {
-                    report.tcp_external_port = Some(port);
+                match natpmp_map_same_port(*gateway, 2, request.tcp_port) {
+                    PortMap::Mapped(port) => report.tcp_external_port = Some(port),
+                    PortMap::Conflict => report.tcp_conflict = true,
+                    PortMap::Failed => {}
                 }
                 if let Some(udp) = request.udp_port {
-                    if let Some(port) = natpmp_map(*gateway, 1, udp, 7_200) {
-                        report.udp_external_port = Some(port);
+                    match natpmp_map_same_port(*gateway, 1, udp) {
+                        PortMap::Mapped(port) => report.udp_external_port = Some(port),
+                        PortMap::Conflict => report.udp_conflict = true,
+                        PortMap::Failed => {}
                     }
                 }
                 if report.tcp_external_port.is_some()
@@ -106,20 +115,33 @@ pub fn forward(request: &ForwardRequest) -> NatReport {
                 }
             }
             if report.tcp_external_port.is_none() {
-                if let Some(port) =
-                    upnp_add_mapping(&device, "TCP", request.lan_ip, request.tcp_port)
-                {
-                    report.tcp_external_port = Some(port);
-                    upnp_detail = format!("UPnP IGD at {location}");
+                match upnp_add_mapping(&device, "TCP", request.lan_ip, request.tcp_port) {
+                    PortMap::Mapped(port) => {
+                        report.tcp_external_port = Some(port);
+                        report.tcp_conflict = false;
+                        upnp_detail = format!("UPnP IGD at {location}");
+                    }
+                    PortMap::Conflict => report.tcp_conflict = true,
+                    PortMap::Failed => {}
                 }
             }
             if let Some(udp) = request.udp_port {
                 if report.udp_external_port.is_none() {
-                    report.udp_external_port =
-                        upnp_add_mapping(&device, "UDP", request.lan_ip, udp);
+                    match upnp_add_mapping(&device, "UDP", request.lan_ip, udp) {
+                        PortMap::Mapped(port) => {
+                            report.udp_external_port = Some(port);
+                            report.udp_conflict = false;
+                        }
+                        PortMap::Conflict => report.udp_conflict = true,
+                        PortMap::Failed => {}
+                    }
                 }
             }
-            if report.tcp_external_port.is_some() || report.udp_external_port.is_some() {
+            if report.tcp_external_port.is_some()
+                || report.udp_external_port.is_some()
+                || report.tcp_conflict
+                || report.udp_conflict
+            {
                 report.method = "upnp".to_string();
                 if !upnp_detail.is_empty() {
                     report.detail = upnp_detail;
@@ -252,6 +274,20 @@ pub fn natpmp_map(
     )
 }
 
+/// Map `port` with NAT-PMP, accepting only external == internal. A gateway
+/// that assigns another external port means ours is taken: drop that mapping
+/// and report a conflict so the agent moves to another local port.
+fn natpmp_map_same_port(gateway: Ipv4Addr, protocol: u8, port: u16) -> PortMap {
+    match natpmp_map(gateway, protocol, port, 7_200) {
+        Some(external) if external == port => PortMap::Mapped(port),
+        Some(_) => {
+            let _ = natpmp_map(gateway, protocol, port, 0);
+            PortMap::Conflict
+        }
+        None => PortMap::Failed,
+    }
+}
+
 fn natpmp_map_at(
     address: SocketAddr,
     protocol: u8,
@@ -382,7 +418,10 @@ fn content_length(head: &str) -> Option<usize> {
 
 /// Read one HTTP response, respecting `Content-Length`. Many routers keep the
 /// socket open, so waiting for EOF can throw away a complete body.
-fn read_http_response(stream: &mut TcpStream) -> Option<String> {
+/// The body of a `200 OK`, or of a `500` SOAP fault when `soap` is set (UPnP
+/// reports errors such as 718 ConflictInMappingEntry that way).
+fn read_http_response(stream: &mut TcpStream, soap: bool) -> Option<String> {
+    let accepted = |status: &str| status.contains(" 200 ") || (soap && status.contains(" 500 "));
     let mut data = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -392,7 +431,7 @@ fn read_http_response(stream: &mut TcpStream) -> Option<String> {
                 data.extend_from_slice(&chunk[..n]);
                 if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
                     let head = String::from_utf8_lossy(&data[..position]);
-                    if !head.lines().next().unwrap_or_default().contains(" 200 ") {
+                    if !accepted(head.lines().next().unwrap_or_default()) {
                         return None;
                     }
                     if let Some(length) = content_length(&head) {
@@ -409,7 +448,7 @@ fn read_http_response(stream: &mut TcpStream) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&data).to_string();
     let (head, body) = text.split_once("\r\n\r\n")?;
-    if !head.lines().next().unwrap_or_default().contains(" 200 ") {
+    if !accepted(head.lines().next().unwrap_or_default()) {
         return None;
     }
     Some(body.to_string())
@@ -423,7 +462,7 @@ fn http_get(url: &str) -> Option<String> {
     let request =
         format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).ok()?;
-    let text = read_http_response(&mut stream)?;
+    let text = read_http_response(&mut stream, false)?;
     Some(text)
 }
 
@@ -437,7 +476,7 @@ fn http_soap(url: &str, action: &str, body: &str) -> Option<String> {
         body.len()
     );
     stream.write_all(request.as_bytes()).ok()?;
-    read_http_response(&mut stream)
+    read_http_response(&mut stream, true)
 }
 
 fn xml_tag(block: &str, tag: &str) -> Option<String> {
@@ -521,28 +560,50 @@ fn xml_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Result of asking the router for a mapping with external port = internal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortMap {
+    Mapped(u16),
+    /// The port is mapped to another machine (UPnP `718
+    /// ConflictInMappingEntry`, or NAT-PMP handed out a different port).
+    Conflict,
+    Failed,
+}
+
+/// Map `port` (external = internal) on the router. Renewing our own mapping
+/// succeeds; a port held by another LAN client is reported as a conflict.
 pub fn upnp_add_mapping(
     device: &UpnpDevice,
     protocol: &str,
     lan_ip: Ipv4Addr,
-    internal_port: u16,
-) -> Option<u16> {
+    port: u16,
+) -> PortMap {
     let body = format!(
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:AddPortMapping xmlns:u="{service}"><NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>{client}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>BeamMMO</NewPortMappingDescription><NewLeaseDuration>7200</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>"#,
         service = device.service.service_type,
-        port = internal_port,
+        port = port,
         protocol = protocol,
         client = xml_escape(&lan_ip.to_string()),
     );
-    let response = http_soap(
+    match http_soap(
         &device.service.control_url,
         &soap_action(device, "AddPortMapping"),
         &body,
-    )?;
-    if response.contains("<errorCode>") {
-        return None;
+    ) {
+        Some(response) => classify_add_mapping(&response, port),
+        None => PortMap::Failed,
     }
-    Some(internal_port)
+}
+
+/// A SOAP fault carries `<errorCode>`; 718 is ConflictInMappingEntry.
+fn classify_add_mapping(response: &str, port: u16) -> PortMap {
+    if !response.contains("<errorCode>") {
+        PortMap::Mapped(port)
+    } else if response.contains("<errorCode>718</errorCode>") {
+        PortMap::Conflict
+    } else {
+        PortMap::Failed
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -609,6 +670,16 @@ pub fn stun_external_ip(server: &str) -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upnp_conflict_is_reported_not_remapped() {
+        let ok = "<s:Envelope><s:Body><u:AddPortMappingResponse/></s:Body></s:Envelope>";
+        let conflict = "<s:Fault><detail><UPnPError><errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription></UPnPError></detail></s:Fault>";
+        let other = "<s:Fault><detail><UPnPError><errorCode>606</errorCode></UPnPError></detail></s:Fault>";
+        assert_eq!(classify_add_mapping(ok, 41255), PortMap::Mapped(41255));
+        assert_eq!(classify_add_mapping(conflict, 41255), PortMap::Conflict);
+        assert_eq!(classify_add_mapping(other, 41255), PortMap::Failed);
+    }
 
     #[test]
     fn natpmp_packets_have_the_documented_shape() {

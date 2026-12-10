@@ -32,7 +32,9 @@ jobs:
           ln -s /opt/beammo/start-agent.sh "$STAGE/usr/bin/beammo"
           chmod 755 "$STAGE/opt/beammo/beam-p2p-agent" "$STAGE/opt/beammo/start-agent.sh"
           cp packaging/linux/control "$STAGE/DEBIAN/control"
+          cp packaging/linux/postinst packaging/linux/postrm "$STAGE/DEBIAN/"
           chmod 644 "$STAGE/DEBIAN/control"
+          chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/postrm"
           mkdir -p dist
           dpkg-deb --build --root-owner-group "$STAGE" "dist/beammo_${VERSION}_amd64.deb"
       - uses: actions/upload-artifact@v4
@@ -101,6 +103,8 @@ jobs:
             - SHA-256 checksums
 
             Server key format is `<map>_<key>`, defaulting to `public`.
+
+            > All players in a session must run the same BeamMMO version.
           files: |
             artifacts/**/*.exe
             artifacts/**/*.deb

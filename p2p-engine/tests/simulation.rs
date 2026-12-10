@@ -1183,3 +1183,445 @@ fn locate_is_forwarded_past_the_first_hop_and_deduplicated() {
     assert_eq!(nodes[0].dht_stats().duplicates, 1);
     assert_eq!(nodes[0].dht_stats().forwarded, 1);
 }
+
+#[test]
+fn mainline_addresses_are_tried_but_never_stored() {
+    let net = InMemoryNetwork::new();
+    let session = session_id("map-transient");
+    // A knows nobody; B is reachable at "B". "dead" answers nothing.
+    let a = spawn(&net, 170, session, b"A", Vec3::ZERO, vec![], false, NodeConfig::new(session));
+    let b = spawn(
+        &net, 171, session, b"B", Vec3::new(30.0, 0.0, 0.0), vec![], false, NodeConfig::new(session),
+    );
+    let mut nodes = vec![a, b];
+    run(&mut nodes, 0, 500, 50);
+    nodes[0].add_transient_seed(b"B".to_vec());
+    nodes[0].add_transient_seed(b"dead".to_vec());
+    assert_eq!(nodes[0].transient_seed_count(), 2);
+    run(&mut nodes, 550, 10_000, 50);
+
+    let a = &nodes[0];
+    assert!(a.peer_snapshot(pid(171)).is_some(), "A should connect to B");
+    // Not kept as a bootstrap seed or relay, not written to the peer cache.
+    assert!(a.config().bootstrap_seeds.is_empty());
+    assert!(a.config().relay_via.is_empty());
+    assert!(a.export_peers().iter().all(|p| p.descriptor.id != pid(171)));
+    // Both addresses forgotten: B answered, "dead" gave up after 3 tries.
+    assert_eq!(a.transient_seed_count(), 0);
+    assert_eq!(a.transient_seed_stats(), (1, 1));
+}
+
+#[test]
+fn far_location_dht_contacts_are_dialled_and_kept_alive() {
+    let net = InMemoryNetwork::new();
+    let session = session_id("map-dht-keepalive");
+    // A and B are 40 km apart: far outside every distance band, so no
+    // Updates flow between them. They are each other's closest DHT contact.
+    let seed = spawn(
+        &net, 180, session, b"seed", Vec3::ZERO, vec![], true, NodeConfig::new(session),
+    );
+    let a = spawn(
+        &net, 181, session, b"A", Vec3::new(20_000.0, 0.0, 0.0),
+        vec![b"seed".to_vec()], false, NodeConfig::new(session),
+    );
+    let b = spawn(
+        &net, 182, session, b"B", Vec3::new(-20_000.0, 0.0, 0.0),
+        vec![b"seed".to_vec()], false, NodeConfig::new(session),
+    );
+    let mut nodes = vec![seed, a, b];
+    run(&mut nodes, 0, 3000, 50);
+    assert!(nodes[1].peer_snapshot(pid(182)).is_none(), "too far for normal dialling");
+
+    let (ks, ka, kb) = (1u64 << 63, 0x10u64, 0x11u64);
+    nodes[0].set_location_key(ks);
+    nodes[0].set_peer_location_key(pid(181), Some(ka));
+    nodes[0].set_peer_location_key(pid(182), Some(kb));
+    nodes[1].set_location_key(ka);
+    nodes[1].set_peer_location_key(pid(180), Some(ks));
+    nodes[2].set_location_key(kb);
+    nodes[2].set_peer_location_key(pid(180), Some(ks));
+
+    // A's Locate ends at B, which dials A despite the distance.
+    nodes[1].announce_location(ka, &[]);
+    run(&mut nodes, 3050, 4500, 50);
+    assert!(nodes[2].peer_snapshot(pid(181)).is_some(), "B should dial A");
+    // The runtime sets keys from positions on Discovered; do the same here.
+    nodes[1].set_peer_location_key(pid(182), Some(kb));
+    nodes[2].set_peer_location_key(pid(181), Some(ka));
+
+    // 40 s: far longer than the 15 s peer timeout.
+    run(&mut nodes, 4550, 44_550, 50);
+    assert!(nodes[1].peer_snapshot(pid(182)).is_some(), "A kept B");
+    assert!(nodes[2].peer_snapshot(pid(181)).is_some(), "B kept A");
+    assert!(nodes[1].dht_stats().keepalives > 0);
+    assert!(nodes[1].dht_stats().keepalive_contacts >= 1);
+}
+
+/// A peer behind NAT: it can dial out, but nobody can open a connection to
+/// it (its TCP port is not forwarded).
+fn spawn_nat(
+    net: &InMemoryNetwork,
+    seed_value: u64,
+    session: u64,
+    endpoint: &[u8],
+    position: Vec3,
+    seeds: Vec<Vec<u8>>,
+) -> Node {
+    let id = PeerId::from_u64(seed_value);
+    let mut config = NodeConfig::new(session);
+    config.session = session;
+    config.bootstrap_seeds = seeds;
+    config.band.enabled = false;
+    let transport = net.attach_nat(id, session, endpoint.to_vec());
+    let mut node = Node::new(id, config, Box::new(transport));
+    node.set_position(position);
+    node
+}
+
+#[test]
+fn open_peer_asks_a_nat_peer_found_by_findnode_to_dial_back() {
+    let net = InMemoryNetwork::new();
+    let session = session_id("map-reverse");
+    // A is behind NAT and only knows the seed. B's port is open. B's lookup
+    // returns A (via the seed), but nothing ever tells A about B: A's key is
+    // far from B's, so B's Locate stops at the seed. B cannot dial A, so it
+    // asks A, through the seed, to dial it instead.
+    let seed = spawn(
+        &net, 190, session, b"seed", Vec3::ZERO, vec![], true, NodeConfig::new(session),
+    );
+    let a = spawn_nat(&net, 191, session, b"A", Vec3::new(20_000.0, 0.0, 0.0), vec![b"seed".to_vec()]);
+    let b = spawn(
+        &net, 192, session, b"B", Vec3::new(-20_000.0, 0.0, 0.0),
+        vec![b"seed".to_vec()], false, NodeConfig::new(session),
+    );
+    let mut nodes = vec![seed, a, b];
+    run(&mut nodes, 0, 3000, 50);
+    assert!(nodes[1].peer_snapshot(pid(190)).is_some(), "A reaches the seed");
+    assert!(nodes[1].peer_snapshot(pid(192)).is_none());
+
+    let (ks, ka, kb) = (1u64 << 63, 0xC000_0000_0000_0000u64, 0x11u64);
+    nodes[0].set_location_key(ks);
+    nodes[0].set_peer_location_key(pid(191), Some(ka));
+    nodes[0].set_peer_location_key(pid(192), Some(kb));
+    nodes[1].set_location_key(ka);
+    nodes[1].set_peer_location_key(pid(190), Some(ks));
+    nodes[2].set_location_key(kb);
+    nodes[2].set_peer_location_key(pid(190), Some(ks));
+    assert_eq!(nodes[2].announce_location(kb, &[]), 1);
+    run(&mut nodes, 3050, 15_000, 50);
+
+    assert_eq!(nodes[1].dht_stats().received, 0, "A never hears B's Locate");
+    assert!(nodes[2].dht_stats().connect_sent >= 1, "B's dials failed, so it asked");
+    assert!(nodes[0].dht_stats().connect_forwarded >= 1, "the seed passed it to A");
+    assert_eq!(nodes[1].dht_stats().connect_answered, 1);
+    assert!(nodes[1].peer_snapshot(pid(192)).is_some(), "A dialled B back");
+    assert!(nodes[2].peer_snapshot(pid(191)).is_some(), "B is connected to A");
+}
+
+#[test]
+fn connect_request_follows_the_locate_path_back_over_two_hops() {
+    let net = InMemoryNetwork::new();
+    let session = session_id("map-reverse-2hop");
+    // A (NAT) - S1 - S2 (NAT) - B (open). A's Locate travels A -> S1 -> S2
+    // -> B. B cannot dial A, and S2 (the peer that handed B the Locate) is
+    // not connected to A, so S2 must route B's Connect back along the hop
+    // the Locate arrived on. A's own lookup cannot reach B: S2 is NATed.
+    let s1 = spawn(
+        &net, 200, session, b"S1", Vec3::ZERO, vec![], true, NodeConfig::new(session),
+    );
+    let b = spawn(
+        &net, 203, session, b"B", Vec3::new(-20_000.0, 0.0, 0.0), vec![], false, NodeConfig::new(session),
+    );
+    let s2 = spawn_nat(
+        &net, 201, session, b"S2", Vec3::new(10.0, 0.0, 0.0),
+        vec![b"S1".to_vec(), b"B".to_vec()],
+    );
+    let a = spawn_nat(&net, 202, session, b"A", Vec3::new(20_000.0, 0.0, 0.0), vec![b"S1".to_vec()]);
+    let mut nodes = vec![s1, s2, a, b];
+    run(&mut nodes, 0, 3000, 50);
+    assert!(nodes[1].peer_snapshot(pid(200)).is_some(), "S2 reaches S1");
+    assert!(nodes[1].peer_snapshot(pid(203)).is_some(), "S2 reaches B");
+    assert!(nodes[1].peer_snapshot(pid(202)).is_none(), "S2 never meets A");
+    assert!(nodes[2].peer_snapshot(pid(203)).is_none());
+
+    let (k1, k2, ka, kb) = (1u64 << 63, 1u64 << 40, 0x10u64, 0x11u64);
+    nodes[0].set_location_key(k1);
+    nodes[0].set_peer_location_key(pid(201), Some(k2));
+    nodes[0].set_peer_location_key(pid(202), Some(ka));
+    nodes[1].set_location_key(k2);
+    nodes[1].set_peer_location_key(pid(200), Some(k1));
+    nodes[1].set_peer_location_key(pid(203), Some(kb));
+    nodes[2].set_location_key(ka);
+    nodes[2].set_peer_location_key(pid(200), Some(k1));
+    nodes[3].set_location_key(kb);
+    nodes[3].set_peer_location_key(pid(201), Some(k2));
+    assert_eq!(nodes[2].announce_location(ka, &[]), 1);
+    run(&mut nodes, 3050, 15_000, 50);
+
+    assert!(nodes[3].dht_stats().received >= 1, "the Locate reached B");
+    assert!(nodes[3].dht_stats().connect_sent >= 1);
+    assert!(nodes[1].dht_stats().connect_forwarded >= 1, "S2 used the reverse route");
+    assert!(nodes[0].dht_stats().connect_forwarded >= 1, "S1 delivered it to A");
+    assert_eq!(nodes[2].dht_stats().connect_answered, 1);
+    assert!(nodes[2].peer_snapshot(pid(203)).is_some(), "A dialled B back");
+}
+
+#[test]
+fn two_players_play_when_only_one_has_its_tcp_port_open() {
+    let net = InMemoryNetwork::new();
+    let session = session_id("map-one-open");
+    // No seed and no relay: Open has a forwarded port, Natted has none. They
+    // find each other only through Mainline addresses.
+    let open = spawn(&net, 210, session, b"Open", Vec3::ZERO, vec![], false, NodeConfig::new(session));
+    let natted = spawn_nat(&net, 211, session, b"Natted", Vec3::new(30.0, 0.0, 0.0), vec![]);
+    let mut nodes = vec![open, natted];
+    run(&mut nodes, 0, 500, 50);
+
+    // Open hears about Natted first: its dials fail and it gives up.
+    nodes[0].add_transient_seed(b"Natted".to_vec());
+    run(&mut nodes, 550, 10_000, 50);
+    assert!(nodes[0].peer_snapshot(pid(211)).is_none());
+    // Natted's next Mainline lookup returns Open, and it dials out.
+    nodes[1].add_transient_seed(b"Open".to_vec());
+    run(&mut nodes, 10_050, 14_000, 50);
+    assert!(nodes[0].peer_snapshot(pid(211)).is_some(), "Open accepted Natted");
+    assert!(nodes[1].peer_snapshot(pid(210)).is_some());
+
+    // Reliable game messages flow both ways over Natted's outbound socket.
+    assert!(nodes[0].send_app(pid(211), b"spawn-from-open".to_vec()));
+    assert!(nodes[1].send_app(pid(210), b"spawn-from-natted".to_vec()));
+    let events = run(&mut nodes, 14_050, 16_000, 50);
+    let got = |at: u64, text: &[u8]| {
+        events.iter().any(|(id, e)| {
+            *id == pid(at) && matches!(e, NodeEvent::AppReceived { payload, .. } if payload == text)
+        })
+    };
+    assert!(got(211, b"spawn-from-open"), "Natted received Open's message");
+    assert!(got(210, b"spawn-from-natted"), "Open received Natted's message");
+
+    // Both stay connected: Open's keepalives travel down the same socket.
+    run(&mut nodes, 16_050, 60_000, 50);
+    assert!(nodes[0].peer_snapshot(pid(211)).is_some());
+    assert!(nodes[1].peer_snapshot(pid(210)).is_some());
+}
+
+/// Two NATed players and one reachable player who volunteers as a relay.
+/// Nobody configures the volunteer as a relay: the NATed pair learn of each
+/// other through it and pick it because it introduced them.
+fn volunteer_relay_case(volunteer: bool) -> (Vec<Node>, Vec<(PeerId, NodeEvent)>) {
+    let net = InMemoryNetwork::new();
+    let session = session_id("map-volunteer");
+    let mut open = spawn(&net, 300, session, b"Open", Vec3::ZERO, vec![], true, NodeConfig::new(session));
+    open.set_relay_for_others(volunteer);
+    let a = spawn_nat(&net, 301, session, b"A", Vec3::new(10.0, 0.0, 0.0), vec![b"Open".to_vec()]);
+    let b = spawn_nat(&net, 302, session, b"B", Vec3::new(-10.0, 0.0, 0.0), vec![b"Open".to_vec()]);
+    let mut nodes = vec![open, a, b];
+    run(&mut nodes, 0, 15_000, 50);
+    if nodes[1].peer_snapshot(pid(302)).is_some() {
+        nodes[1].send_app(pid(302), b"spawn-from-a".to_vec());
+        nodes[2].send_app(pid(301), b"spawn-from-b".to_vec());
+    }
+    let events = run(&mut nodes, 15_050, 18_000, 50);
+    (nodes, events)
+}
+
+#[test]
+fn nat_players_connect_through_a_volunteer_relay() {
+    let (nodes, events) = volunteer_relay_case(true);
+    assert!(nodes[1].peer_snapshot(pid(302)).is_some(), "A reached B");
+    assert!(nodes[2].peer_snapshot(pid(301)).is_some(), "B reached A");
+    assert!(nodes[0].stats().relay_forwarded > 0, "Open forwarded frames");
+    let got = |at: u64, text: &[u8]| {
+        events.iter().any(|(id, e)| {
+            *id == pid(at) && matches!(e, NodeEvent::AppReceived { payload, .. } if payload == text)
+        })
+    };
+    assert!(got(302, b"spawn-from-a"));
+    assert!(got(301, b"spawn-from-b"));
+
+    // Without the volunteer (and without UDP) the pair cannot meet.
+    let (nodes, _) = volunteer_relay_case(false);
+    assert!(nodes[1].peer_snapshot(pid(302)).is_none());
+    assert_eq!(nodes[0].stats().relay_forwarded, 0);
+}
+
+/// A NATed node with a UDP fast path on a datagram network.
+#[allow(clippy::too_many_arguments)]
+fn spawn_nat_udp(
+    net: &InMemoryNetwork,
+    fast_net: &InMemoryNetwork,
+    seed_value: u64,
+    session: u64,
+    name: &str,
+    position: Vec3,
+    seeds: Vec<Vec<u8>>,
+) -> Node {
+    let mut node = spawn_nat(net, seed_value, session, name.as_bytes(), position, seeds);
+    let udp = format!("{name}-udp").into_bytes();
+    node.attach_fast_transport(Box::new(fast_net.attach_nat(pid(seed_value), session, udp.clone())));
+    node.set_fast_public_endpoint(udp);
+    node
+}
+
+fn received_in_order(events: &[(PeerId, NodeEvent)], at: PeerId, expected: &[Vec<u8>]) -> bool {
+    let got: Vec<&Vec<u8>> = events
+        .iter()
+        .filter_map(|(id, e)| match e {
+            NodeEvent::AppReceived { payload, .. } if *id == at => Some(payload),
+            _ => None,
+        })
+        .collect();
+    got.len() == expected.len() && got.iter().zip(expected).all(|(a, b)| *a == b)
+}
+
+#[test]
+fn nat_players_with_no_relay_play_over_punched_udp() {
+    let net = InMemoryNetwork::new();
+    let fast_net = InMemoryNetwork::new_datagram();
+    // Lose one datagram in seven: the reliable channel must recover.
+    fast_net.set_drop_every(7);
+    let session = session_id("map-punch-reliable");
+    // Open is reachable but does NOT relay. It only introduces A and B.
+    let mut open = spawn(&net, 310, session, b"Open", Vec3::ZERO, vec![], true, NodeConfig::new(session));
+    open.attach_fast_transport(Box::new(fast_net.attach(pid(310), session, b"Open-udp".to_vec())));
+    open.set_fast_public_endpoint(b"Open-udp".to_vec());
+    let a = spawn_nat_udp(&net, &fast_net, 311, session, "A", Vec3::new(10.0, 0.0, 0.0), vec![b"Open".to_vec()]);
+    let b = spawn_nat_udp(&net, &fast_net, 312, session, "B", Vec3::new(-10.0, 0.0, 0.0), vec![b"Open".to_vec()]);
+    let mut nodes = vec![open, a, b];
+    run(&mut nodes, 0, 20_000, 50);
+    assert!(nodes[1].peer_snapshot(pid(312)).is_some(), "A reached B over UDP");
+    assert!(nodes[2].peer_snapshot(pid(311)).is_some(), "B reached A over UDP");
+    assert_eq!(nodes[0].stats().relay_forwarded, 0, "nothing was relayed");
+
+    // Spawn-sized reliable messages (several fragments each) arrive complete
+    // and in order despite the loss.
+    let messages: Vec<Vec<u8>> = (0..12u8).map(|i| vec![i; 3_000 + i as usize * 211]).collect();
+    for m in &messages {
+        assert!(nodes[1].send_app(pid(312), m.clone()));
+    }
+    let events = run(&mut nodes, 20_050, 26_000, 50);
+    assert!(received_in_order(&events, pid(312), &messages), "B got every message in order");
+    assert!(nodes[1].stats().rel_retransmits > 0, "loss was repaired by retransmission");
+    assert!(nodes[2].stats().rel_messages_received >= messages.len() as u64);
+
+    // They stay connected (keepalives on the punched path).
+    run(&mut nodes, 26_050, 70_000, 50);
+    assert!(nodes[1].peer_snapshot(pid(312)).is_some());
+    assert!(nodes[2].peer_snapshot(pid(311)).is_some());
+}
+
+#[test]
+fn nat_players_found_only_through_mainline_meet_over_udp() {
+    let net = InMemoryNetwork::new();
+    let fast_net = InMemoryNetwork::new_datagram();
+    let session = session_id("map-mainline-udp");
+    // No seed, no relay, no third player: each found the other's UDP address
+    // in the Mainline DHT.
+    let a = spawn_nat_udp(&net, &fast_net, 321, session, "A", Vec3::new(10.0, 0.0, 0.0), vec![]);
+    let b = spawn_nat_udp(&net, &fast_net, 322, session, "B", Vec3::new(-10.0, 0.0, 0.0), vec![]);
+    let mut nodes = vec![a, b];
+    run(&mut nodes, 0, 1_000, 50);
+    nodes[0].add_transient_punch(b"B-udp".to_vec());
+    run(&mut nodes, 1_050, 3_000, 50);
+    nodes[1].add_transient_punch(b"A-udp".to_vec());
+    run(&mut nodes, 3_050, 10_000, 50);
+    assert!(nodes[0].peer_snapshot(pid(322)).is_some(), "A reached B");
+    assert!(nodes[1].peer_snapshot(pid(321)).is_some(), "B reached A");
+
+    let messages = vec![b"spawn".to_vec(), vec![9; 5_000], b"delete".to_vec()];
+    for m in &messages {
+        assert!(nodes[1].send_app(pid(321), m.clone()));
+    }
+    let events = run(&mut nodes, 10_050, 13_000, 50);
+    assert!(received_in_order(&events, pid(321), &messages));
+}
+
+// ---------------------------------------------------------------------------
+// Symmetric NAT (port-modelling UDP simulator)
+// ---------------------------------------------------------------------------
+
+use p2p_netcode::{node::UdpNat, SimNat, UdpSim};
+
+/// Two open players (R1, R2) and two NATed players A and B with the given UDP
+/// NAT types. Nobody relays unless `relay` is set. Returns the nodes after
+/// `until` ms and the events of a final message exchange A -> B.
+fn nat_pair_case(
+    a_nat: SimNat,
+    b_nat: SimNat,
+    relay: bool,
+    until: u64,
+) -> (Vec<Node>, Vec<(PeerId, NodeEvent)>) {
+    let net = InMemoryNetwork::new();
+    let sim = UdpSim::new();
+    let session = session_id("map-symmetric");
+    let mut nodes = Vec::new();
+    for (n, nat, open) in [
+        (400u64, SimNat::Open, true),
+        (401, SimNat::Open, true),
+        (402, a_nat, false),
+        (403, b_nat, false),
+    ] {
+        let name = format!("N{n}");
+        let seeds = if n == 400 { vec![] } else { vec![b"N400".to_vec()] };
+        let position = Vec3::new((n - 400) as f32 * 10.0, 0.0, 0.0);
+        let mut node = if open {
+            spawn(&net, n, session, name.as_bytes(), position, seeds, n == 400, NodeConfig::new(session))
+        } else {
+            spawn_nat(&net, n, session, name.as_bytes(), position, seeds)
+        };
+        let ip = sim.add_host(nat);
+        let udp = sim.bind(ip, 40_000, pid(n));
+        node.set_fast_public_endpoint(udp.local_addr().to_string().into_bytes());
+        node.attach_fast_transport(Box::new(udp));
+        if relay && n == 400 {
+            node.set_relay_for_others(true);
+        }
+        nodes.push(node);
+    }
+    run(&mut nodes, 0, until, 50);
+    if nodes[2].peer_snapshot(pid(403)).is_some() {
+        nodes[2].send_app(pid(403), vec![5; 4_000]);
+    }
+    let events = run(&mut nodes, until + 50, until + 4_000, 50);
+    (nodes, events)
+}
+
+fn got_app(events: &[(PeerId, NodeEvent)], at: PeerId, len: usize) -> bool {
+    events.iter().any(|(id, e)| {
+        *id == at && matches!(e, NodeEvent::AppReceived { payload, .. } if payload.len() == len)
+    })
+}
+
+#[test]
+fn symmetric_nat_player_meets_a_cone_nat_player_by_birthday_punching() {
+    let (nodes, events) = nat_pair_case(SimNat::Symmetric, SimNat::Cone, false, 60_000);
+    assert_eq!(nodes[2].udp_nat(), UdpNat::Symmetric, "A detects its symmetric NAT");
+    assert_eq!(nodes[3].udp_nat(), UdpNat::Cone, "B detects its cone NAT");
+    assert!(nodes[2].peer_snapshot(pid(403)).is_some(), "A reached B");
+    assert!(nodes[3].peer_snapshot(pid(402)).is_some(), "B reached A");
+    assert!(nodes[2].peer_snapshot(pid(403)).unwrap().fast);
+    assert!(nodes[2].stats().hard_sprays > 0 && nodes[3].stats().hard_probes > 0);
+    assert_eq!(nodes[0].stats().relay_forwarded + nodes[1].stats().relay_forwarded, 0);
+    assert!(got_app(&events, pid(403), 4_000), "reliable message crossed the punched path");
+}
+
+#[test]
+fn two_cone_nat_players_punch_directly() {
+    let (nodes, events) = nat_pair_case(SimNat::Cone, SimNat::Cone, false, 20_000);
+    assert_eq!(nodes[2].udp_nat(), UdpNat::Cone);
+    assert!(nodes[2].peer_snapshot(pid(403)).is_some());
+    assert_eq!(nodes[3].stats().hard_probes, 0, "no birthday punching needed");
+    assert!(got_app(&events, pid(403), 4_000));
+}
+
+#[test]
+fn two_symmetric_nat_players_fall_back_to_a_volunteer_relay() {
+    // Punching cannot work between two symmetric NATs.
+    let (nodes, _) = nat_pair_case(SimNat::Symmetric, SimNat::Symmetric, false, 40_000);
+    assert!(nodes[2].peer_snapshot(pid(403)).is_none());
+    // A reachable volunteer carries them.
+    let (nodes, events) = nat_pair_case(SimNat::Symmetric, SimNat::Symmetric, true, 40_000);
+    assert!(nodes[2].peer_snapshot(pid(403)).is_some());
+    assert!(nodes[0].stats().relay_forwarded > 0);
+    assert!(got_app(&events, pid(403), 4_000));
+}

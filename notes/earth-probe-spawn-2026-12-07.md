@@ -13,7 +13,7 @@ Findings:
 - Restarting the agent while BeamNG stayed running cleared
   `local_player_spawned`; on Earth, an anchor is now sufficient to allow remote
   `Os` injection.
-- Probe1 was injected 10 m east of Dave. Host Earth status then showed
+- Probe1 was injected 10 m east of HostPlayer. Host Earth status then showed
   `knownPeers=2` with Probe1 at the same anchor.
 - The host game threw `MPVehicleGE.lua:1924 attempt to index local 'veh' (a nil
   value)` during the probe. Nil guard added to the native asset in 0.0.39.

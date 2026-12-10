@@ -8,10 +8,13 @@ use crate::transport::Endpoint;
 pub const MAGIC: [u8; 4] = *b"BMP2";
 /// Bumped when the wire format changes. Version 4 advertises separate upload and
 /// download radii on [`PeerDescriptor`] (version 3 added the UDP endpoint and
-/// hole-punching bodies).
-pub const VERSION: u16 = 5;
+/// hole-punching bodies). Version 6 added `Connect`, the descriptor's
+/// `relay` flag and the reliable UDP channel (`Rel`/`RelAck`).
+pub const VERSION: u16 = 6;
 
 const MAX_ENDPOINT_LEN: usize = 1024;
+/// Largest payload of one [`Body::Rel`] fragment.
+pub const MAX_REL_CHUNK: usize = 4096;
 const MAX_TOKEN_LEN: usize = 256;
 const MAX_PEERS: usize = 512;
 const MAX_PAYLOAD: usize = 32 * 1024 * 1024;
@@ -38,6 +41,12 @@ pub struct PeerDescriptor {
     pub download_radii: Radii,
     /// Reachable only through a relay hub; its endpoints are intentionally empty.
     pub relay_only: bool,
+    /// Reachable from the internet and willing to forward `Relay` frames for
+    /// peers that cannot reach each other directly.
+    pub relay: bool,
+    /// Our UDP NAT is symmetric (a new public port per destination), so plain
+    /// hole punching cannot reach us; peers use birthday punching instead.
+    pub udp_hard: bool,
     /// Last sequence number this peer announced.
     pub seq: u64,
     /// Sender-local timestamp, informational only.
@@ -60,6 +69,8 @@ impl PeerDescriptor {
             upload_radii,
             download_radii,
             relay_only: false,
+            relay: false,
+            udp_hard: false,
             seq: 0,
             updated_ms: 0,
         }
@@ -167,6 +178,30 @@ pub enum Body {
         target: u64,
         peers: Vec<(u64, PeerDescriptor)>,
     },
+    /// Connection reversal: `requester` could not dial `target` (normally
+    /// because `target` is behind NAT and cannot accept TCP), so it asks the
+    /// peer that introduced `target` to pass this on. `target` then dials
+    /// `requester`, whose port is open, and the pair connects over that
+    /// outbound socket. Forwarded at most `ttl` hops.
+    Connect {
+        target: PeerId,
+        requester: PeerDescriptor,
+        ttl: u8,
+    },
+    /// One fragment of a message on the reliable UDP channel. `seq` numbers
+    /// fragments within channel `epoch`; a message is `count` consecutive
+    /// fragments, `index` 0..count. Delivered in order, acknowledged by
+    /// [`Body::RelAck`], retransmitted until then.
+    Rel {
+        epoch: u64,
+        seq: u64,
+        index: u16,
+        count: u16,
+        data: Vec<u8>,
+    },
+    /// Acknowledges every fragment below `next` in `epoch`, plus fragment
+    /// `next + 1 + i` for each set bit `i` of `bits`.
+    RelAck { epoch: u64, next: u64, bits: u64 },
 }
 
 /// The unit of transport. Every message carries its owner's positional data.
@@ -328,6 +363,36 @@ fn encode_body(w: &mut Writer, body: &Body) {
                 encode_descriptor(w, descriptor);
             }
         }
+        Body::Connect {
+            target,
+            requester,
+            ttl,
+        } => {
+            w.u8(20);
+            w.fixed(target.as_bytes());
+            encode_descriptor(w, requester);
+            w.u8(*ttl);
+        }
+        Body::Rel {
+            epoch,
+            seq,
+            index,
+            count,
+            data,
+        } => {
+            w.u8(21);
+            w.u64(*epoch);
+            w.u64(*seq);
+            w.u16(*index);
+            w.u16(*count);
+            w.bytes(data);
+        }
+        Body::RelAck { epoch, next, bits } => {
+            w.u8(22);
+            w.u64(*epoch);
+            w.u64(*next);
+            w.u64(*bits);
+        }
         Body::UdpProbe { nonce } => {
             w.u8(13);
             w.u64(*nonce);
@@ -429,6 +494,23 @@ fn decode_body(r: &mut Reader<'_>) -> Result<Body, DecodeError> {
             }
             Ok(Body::FindNodeResponse { target, peers })
         }
+        20 => Ok(Body::Connect {
+            target: r.peer_id()?,
+            requester: decode_descriptor(r)?,
+            ttl: r.u8()?,
+        }),
+        21 => Ok(Body::Rel {
+            epoch: r.u64()?,
+            seq: r.u64()?,
+            index: r.u16()?,
+            count: r.u16()?,
+            data: r.bytes_limited(MAX_REL_CHUNK)?,
+        }),
+        22 => Ok(Body::RelAck {
+            epoch: r.u64()?,
+            next: r.u64()?,
+            bits: r.u64()?,
+        }),
         tag => Err(DecodeError(format!("unknown body tag {tag}"))),
     }
 }
@@ -444,7 +526,7 @@ fn encode_descriptor(w: &mut Writer, d: &PeerDescriptor) {
     w.f32(d.download_radii.realtime);
     w.f32(d.download_radii.lowfreq);
     w.f32(d.download_radii.gossip);
-    w.u8(u8::from(d.relay_only));
+    w.u8(u8::from(d.relay_only) | (u8::from(d.relay) << 1) | (u8::from(d.udp_hard) << 2));
     w.u64(d.seq);
     w.u64(d.updated_ms);
 }
@@ -456,7 +538,10 @@ fn decode_descriptor(r: &mut Reader<'_>) -> Result<PeerDescriptor, DecodeError> 
     let position = r.vec3()?;
     let upload_radii = Radii::new(r.f32()?, r.f32()?, r.f32()?);
     let download_radii = Radii::new(r.f32()?, r.f32()?, r.f32()?);
-    let relay_only = r.u8()? != 0;
+    let flags = r.u8()?;
+    let relay_only = flags & 1 != 0;
+    let relay = flags & 2 != 0;
+    let udp_hard = flags & 4 != 0;
     let seq = r.u64()?;
     let updated_ms = r.u64()?;
     Ok(PeerDescriptor {
@@ -467,6 +552,8 @@ fn decode_descriptor(r: &mut Reader<'_>) -> Result<PeerDescriptor, DecodeError> 
         upload_radii,
         download_radii,
         relay_only,
+        relay,
+        udp_hard,
         seq,
         updated_ms,
     })
@@ -624,6 +711,8 @@ mod tests {
             upload_radii: Radii::new(100.0, 500.0, 1200.0),
             download_radii: Radii::new(80.0, 400.0, 1000.0),
             relay_only: true,
+            relay: true,
+            udp_hard: true,
             seq: 7,
             updated_ms: 1234,
         }
@@ -709,6 +798,11 @@ mod tests {
             target: 0x1234_5678_9abc,
             peers: vec![(0x42, descriptor())],
         });
+        roundtrip(Body::Connect {
+            target: PeerId::from_u64(9),
+            requester: descriptor(),
+            ttl: 3,
+        });
         roundtrip(Body::UdpProbe { nonce: 5 });
         roundtrip(Body::UdpProbeReply {
             nonce: 5,
@@ -716,6 +810,18 @@ mod tests {
         });
         roundtrip(Body::Punch { nonce: 6 });
         roundtrip(Body::PunchAck { nonce: 6 });
+        roundtrip(Body::Rel {
+            epoch: 0xfeed,
+            seq: 12,
+            index: 1,
+            count: 3,
+            data: vec![7; 900],
+        });
+        roundtrip(Body::RelAck {
+            epoch: 0xfeed,
+            next: 13,
+            bits: 0b101,
+        });
     }
 
     #[test]

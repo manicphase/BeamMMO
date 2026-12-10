@@ -1,6 +1,7 @@
 pub mod app;
 pub mod beam;
 pub mod config;
+pub mod firewall;
 pub mod geodesy;
 pub mod maps;
 pub mod nat;

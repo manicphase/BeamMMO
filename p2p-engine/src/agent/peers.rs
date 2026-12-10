@@ -199,6 +199,9 @@ pub fn load(path: &Path, session: u64) -> Vec<CacheEntry> {
                 upload_radii: Radii::new(up_rt, up_lf, up_gs),
                 download_radii: Radii::new(down_rt, down_lf, down_gs),
                 relay_only,
+                // Re-learned from the peer's own descriptor when we meet it.
+                relay: false,
+                udp_hard: false,
                 seq,
                 updated_ms: updated,
             },
@@ -285,6 +288,8 @@ mod tests {
             upload_radii: Radii::new(100.0, 500.0, 1000.0),
             download_radii: Radii::new(120.0, 550.0, 1100.0),
             relay_only: true,
+            relay: false,
+            udp_hard: false,
             seq: 7,
             updated_ms: 42,
         }

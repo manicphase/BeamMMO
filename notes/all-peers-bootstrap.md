@@ -3,7 +3,7 @@
 `Body::BootstrapRequest` is now answered by every peer, not only `--host` /
 `--seed-only` nodes. A new player can be seeded to any normal client.
 
-Verified with Dave seeded only to random Drop3:
+Verified with HostPlayer seeded only to random Drop3:
 
 ```text
 bootstrap returned 32 peer(s)

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Remove the ufw rules this package added (never rules the user made).
+set -e
+MARKER=/etc/beammo/ufw-allowed
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if [ -f "$MARKER" ] && command -v ufw >/dev/null 2>&1; then
+    grep -q "^tcp .* added" "$MARKER" && ufw delete allow 41200:41299/tcp >/dev/null 2>&1 || true
+    grep -q "^udp .* added" "$MARKER" && ufw delete allow 59000:59099/udp >/dev/null 2>&1 || true
+  fi
+  rm -f "$MARKER"
+  rmdir /etc/beammo 2>/dev/null || true
+fi
+exit 0
