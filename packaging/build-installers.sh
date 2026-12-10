@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="0.3.2_standalone"
+VERSION="0.3.3_standalone"
 OUT="$ROOT/dist/installers"
 GUEST="$ROOT/dist/BeamMMO-Guest"
 STAGE="$OUT/stage"
@@ -35,6 +35,7 @@ cp -r "$GUEST/LICENSES" "$STAGE/linux/opt/beammo/LICENSES"
 cp "$ROOT/packaging/README.txt" "$STAGE/linux/usr/share/doc/beammo/README.txt"
 cp "$ROOT/packaging/linux/beammo.desktop" "$STAGE/linux/usr/share/applications/"
 ln -s /opt/beammo/start-agent.sh "$STAGE/linux/usr/bin/beammo"
+ln -s /opt/beammo/start-agent.sh "$STAGE/linux/usr/bin/beammmo"
 chmod 755 "$STAGE/linux/opt/beammo/beam-p2p-agent" "$STAGE/linux/opt/beammo/start-agent.sh"
 cp "$ROOT/packaging/linux/control" "$STAGE/linux/DEBIAN/control"
 chmod 644 "$STAGE/linux/DEBIAN/control"

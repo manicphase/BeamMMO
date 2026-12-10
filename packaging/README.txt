@@ -1,4 +1,4 @@
-BeamMMO v0.3.2_standalone
+BeamMMO v0.3.3_standalone
 ==============
 
 BeamMMO runs BeamNG.drive through a peer-to-peer swarm. The installer contains
@@ -14,7 +14,8 @@ Requirements
 
 Quick start
 -----------
-1. Launch BeamMMO from the Start Menu (Windows) or the Beammo app (Linux).
+1. Launch BeamMMO from the Start Menu (Windows) or run `beammmo` on Linux
+   (the `beammo` command is kept as an alias).
 2. Leave the seed prompt blank and press Enter. The agent joins the public
    swarm for its map and relays for other players when it can.
 3. The dashboard opens automatically. It shows the session key and the

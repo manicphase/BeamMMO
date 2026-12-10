@@ -2,7 +2,7 @@
 Type=Application
 Name=BeamMMO
 Comment=Start the BeamMMO P2P BeamNG lobby
-Exec=beammo
+Exec=beammmo
 Icon=applications-games
 Terminal=true
 Categories=Game;Network;

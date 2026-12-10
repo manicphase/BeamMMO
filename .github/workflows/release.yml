@@ -30,6 +30,7 @@ jobs:
           cp -r packaging/LICENSES "$STAGE/opt/beammo/LICENSES"
           cp packaging/linux/beammo.desktop "$STAGE/usr/share/applications/"
           ln -s /opt/beammo/start-agent.sh "$STAGE/usr/bin/beammo"
+          ln -s /opt/beammo/start-agent.sh "$STAGE/usr/bin/beammmo"
           chmod 755 "$STAGE/opt/beammo/beam-p2p-agent" "$STAGE/opt/beammo/start-agent.sh"
           cp packaging/linux/control "$STAGE/DEBIAN/control"
           cp packaging/linux/postinst packaging/linux/postrm "$STAGE/DEBIAN/"
