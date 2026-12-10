@@ -26,9 +26,11 @@ pub struct AgentConfig {
     pub map: String,
     /// TCP+UDP port the BeamMP launcher connects to (the "server" port).
     pub game_port: u16,
-    /// TCP port used for peer-to-peer agent traffic. 0 picks an ephemeral port.
+    /// TCP port used for peer-to-peer agent traffic. A CLI `0` picks an
+    /// ephemeral port; a saved `0` migrates to the package default 41255.
     pub p2p_port: u16,
-    /// UDP port used for the hole-punched fast path. 0 picks an ephemeral port.
+    /// UDP port used for the hole-punched fast path. A CLI `0` picks an
+    /// ephemeral port; a saved `0` migrates to the package default 59076.
     pub p2p_udp_port: u16,
     /// Attempt direct UDP hole punching for position data.
     pub punch: bool,
@@ -92,6 +94,8 @@ pub struct AgentConfig {
     /// Internal: delay binding after a dashboard-triggered restart on platforms
     /// without exec(), so the previous process releases its sockets.
     pub start_delay_ms: u64,
+    /// True when `--no-config` was given; don't load or save the config file.
+    pub no_config: bool,
     /// Open the dashboard in the desktop browser on startup (best effort).
     pub open_dashboard: bool,
     /// Optional path to the BeamMP Launcher; auto-detected when unset.
@@ -199,8 +203,24 @@ impl SavedConfig {
             return config;
         };
         let mut config: Self = serde_json::from_str(&text).unwrap_or_default();
+        let defaults = AgentConfig::default();
+        let mut changed = false;
+        // Older/test-written configs used 0 for the P2P ports. In a saved
+        // config that means "package default", not an OS-random ephemeral port:
+        // random ports fall outside the ufw range installed by the .deb.
+        if config.p2p_port == 0 {
+            config.p2p_port = defaults.p2p_port;
+            changed = true;
+        }
+        if config.p2p_udp_port == 0 {
+            config.p2p_udp_port = defaults.p2p_udp_port;
+            changed = true;
+        }
         if config.instance_id.trim().is_empty() {
             config.instance_id = new_instance_id();
+            changed = true;
+        }
+        if changed {
             let _ = config.save();
         }
         config
@@ -228,8 +248,14 @@ impl SavedConfig {
         }
         // The live game reports the map; do not preselect or restore one.
         // cfg.map stays empty until a BMMap packet arrives.
-        cfg.p2p_port = self.p2p_port;
-        cfg.p2p_udp_port = self.p2p_udp_port;
+        // The CLI can still request 0 for an ephemeral test port; a saved 0
+        // is treated as the documented package default.
+        if self.p2p_port != 0 {
+            cfg.p2p_port = self.p2p_port;
+        }
+        if self.p2p_udp_port != 0 {
+            cfg.p2p_udp_port = self.p2p_udp_port;
+        }
         cfg.upload_bps = self.upload_bps.max(1);
         cfg.download_bps = self.download_bps.max(1);
         cfg.max_render_cars = self.max_render_cars;
@@ -276,6 +302,9 @@ impl AgentConfig {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        if self.no_config {
+            return Ok(());
+        }
         SavedConfig::from_cfg(self).save()
     }
 }
@@ -329,6 +358,7 @@ impl Default for AgentConfig {
             private_mode: false,
             hub_token: None,
             start_delay_ms: 0,
+            no_config: false,
             open_dashboard: true,
             beammp_launcher: None,
             max_render_cars: 8,
@@ -480,7 +510,7 @@ impl AgentConfig {
                         .parse()
                         .map_err(|_| "--render-target-ups must be updates/second".to_string())?
                 }
-                "--no-config" => {}
+                "--no-config" => cfg.no_config = true,
                 "--no-peer-cache" => cfg.peer_cache = false,
                 "--peer-cache" => {
                     cfg.peer_cache = true;
@@ -638,7 +668,7 @@ OPTIONS:
   --verbose, -v               Log discovered peers and connection changes.
   --peer-cache <FILE>         Remember peers in FILE for seedless bootstrapping.
   --no-peer-cache             Do not read/write the peer cache.
-  --no-config                 Do not load the saved config file.
+  --no-config                 Do not load or save the config file.
   --web-port <PORT>           Dashboard port (default 8420, 0 = ephemeral).
   --web-bind <ADDR>           Dashboard bind address (default 127.0.0.1).
   --no-web                    Disable the web dashboard.
@@ -691,4 +721,42 @@ NOTES:
 
 pub fn from_env() -> Result<AgentConfig, String> {
     AgentConfig::from_args(env::args().skip(1))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_zero_ports_use_package_defaults() {
+        let mut cfg = AgentConfig::default();
+        let saved = SavedConfig {
+            p2p_port: 0,
+            p2p_udp_port: 0,
+            ..SavedConfig::default()
+        };
+        saved.apply_to(&mut cfg);
+        assert_eq!(cfg.p2p_port, 41255);
+        assert_eq!(cfg.p2p_udp_port, 59076);
+    }
+
+    #[test]
+    fn cli_zero_ports_stay_ephemeral_and_no_config_is_recorded() {
+        let cfg = AgentConfig::from_args(
+            [
+                "--no-config",
+                "--p2p-port",
+                "0",
+                "--p2p-udp-port",
+                "0",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("config");
+        assert_eq!(cfg.p2p_port, 0);
+        assert_eq!(cfg.p2p_udp_port, 0);
+        assert!(cfg.no_config);
+    }
 }

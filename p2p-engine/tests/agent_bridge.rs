@@ -61,6 +61,7 @@ fn spawn_agent_on(name: &str, map: Option<&str>, extra: &[&str]) -> AgentProc {
         "--public-endpoint",
         "127.0.0.1:0",
         "--no-port-forward",
+        "--no-ai-traffic",
         "--no-peer-cache",
         "--no-bt-dht",
         "--no-config",

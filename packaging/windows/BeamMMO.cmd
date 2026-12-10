@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 echo.
-echo  BeamMMO v0.3.3_standalone
+echo  BeamMMO v0.3.4_standalone
 echo  ---------------
 echo  Leave the seed blank to join the public swarm and relay for others.
 echo  Or paste a host seed (host:port) if Mainline DHT is blocked.

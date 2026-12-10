@@ -87,6 +87,15 @@ pub fn ufw_warning_from(
     ))
 }
 
+/// The shell command part of a [`ufw_warning`] message, or an empty string
+/// when the warning does not contain one.
+pub fn command_from_warning(warning: &str) -> &str {
+    warning
+        .split_once("Run: ")
+        .map(|(_, command)| command)
+        .unwrap_or("")
+}
+
 /// Allow the whole BeamMMO range when the port is inside it (one rule keeps
 /// working if the agent later picks another free port), else just the port.
 fn rule(proto: &str, port: u16, range: (u16, u16)) -> String {
@@ -162,6 +171,11 @@ mod tests {
             warning.contains("sudo ufw allow 41200:41299/tcp && sudo ufw allow 59000:59099/udp"),
             "{warning}"
         );
+        assert_eq!(
+            command_from_warning(&warning),
+            "sudo ufw allow 41200:41299/tcp && sudo ufw allow 59000:59099/udp"
+        );
+        assert_eq!(command_from_warning("no command here"), "");
         // A port outside the BeamMMO ranges gets a rule for that port only,
         // and a covered UDP port is not mentioned.
         let warning =

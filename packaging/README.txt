@@ -1,4 +1,4 @@
-BeamMMO v0.3.3_standalone
+BeamMMO v0.3.4_standalone
 ==============
 
 BeamMMO runs BeamNG.drive through a peer-to-peer swarm. The installer contains
@@ -38,6 +38,31 @@ bootstrap address at the seed prompt, or in the dashboard's Bootstrap &
 internet panel. Set a different server key in the dashboard's Session and
 server key panel to play only with friends on that key.
 
+Linux installation
+------------------
+Download `beammo_<version>_amd64.deb` from the BeamMMO Releases page, then
+install the downloaded file:
+
+    sudo apt install ./beammo_<version>_amd64.deb
+
+If your apt does not support installing a local .deb, use:
+
+    sudo dpkg -i beammo_<version>_amd64.deb
+    sudo apt-get install -f    # only if dpkg reports missing dependencies
+
+Start it with:
+
+    beammmo
+
+`beammmo` (three m's) is the canonical command; `beammo` is kept as an alias.
+The package installs the agent under /opt/beammo, adds the application-menu
+entry and opens the BeamMMO P2P ranges in ufw. The dashboard is at
+http://127.0.0.1:8420/ after you press Enter at the seed prompt.
+
+Uninstall with:
+
+    sudo apt remove beammo
+
 Player name
 -----------
 The dashboard's Session panel has a Player name field. It is saved with the
@@ -75,7 +100,9 @@ reachable port; the agent asks the router (UPnP/NAT-PMP) to map it.
   Linux: the .deb allows both ranges in ufw (and removes them again on
     uninstall). Without the package:
       sudo ufw allow 41200:41299/tcp && sudo ufw allow 59000:59099/udp
-    The dashboard (Router / NAT) warns when ufw would drop the ports.
+    The dashboard (Router / NAT) warns when ufw would drop the ports. The
+    Network ports panel then shows the exact rule in a read-only box with a
+    Copy button.
   Windows: allow BeamMMO on Private networks when prompted.
 If UPnP is unavailable, forward TCP 41255 and UDP 59076 to the host machine.
 The game port 30814 is local only.

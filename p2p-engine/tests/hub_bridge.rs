@@ -135,6 +135,8 @@ fn public_hub_registers_private_proxy_and_can_revoke_it() {
             "--no-web",
             "--no-port-forward",
             "--no-peer-cache",
+            "--no-config",
+            "--no-ai-traffic",
             "--no-band-adaptation",
             "--no-auto-render",
             "--max-render-cars",

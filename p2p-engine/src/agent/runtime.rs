@@ -1099,12 +1099,15 @@ impl Agent {
         if !self.public_endpoint.is_empty() {
             dashboard.p2p_endpoint = self.public_endpoint.clone();
         }
-        dashboard.firewall_warning = if self.node.public_inbound_seen() {
+        let warning = if self.node.public_inbound_seen() {
             // Someone on the internet reached us: the firewall lets it through.
             String::new()
         } else {
             self.firewall_warning.clone().unwrap_or_default()
         };
+        dashboard.ufw_command =
+            crate::agent::firewall::command_from_warning(&warning).to_string();
+        dashboard.firewall_warning = warning;
         dashboard.p2p_udp_endpoint =
             String::from_utf8_lossy(self.node.fast_public_endpoint()).to_string();
         let nat = self

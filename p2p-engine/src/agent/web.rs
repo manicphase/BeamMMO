@@ -255,6 +255,8 @@ pub struct Dashboard {
     pub p2p_udp_endpoint: String,
     /// Non-empty when the host firewall (Linux ufw) drops our P2P ports.
     pub firewall_warning: String,
+    /// The exact `sudo ufw allow ...` command to copy when the warning is set.
+    pub ufw_command: String,
     pub web_url: String,
     pub beammp_launcher: String,
     pub beammp_state: String,
@@ -348,9 +350,10 @@ impl Dashboard {
             escape_json(&self.p2p_endpoint)
         ));
         out.push_str(&format!(
-            "\"p2p_udp_endpoint\":\"{}\",\"firewall_warning\":\"{}\",",
+            "\"p2p_udp_endpoint\":\"{}\",\"firewall_warning\":\"{}\",\"ufw_command\":\"{}\",",
             escape_json(&self.p2p_udp_endpoint),
-            escape_json(&self.firewall_warning)
+            escape_json(&self.firewall_warning),
+            escape_json(&self.ufw_command)
         ));
         out.push_str(&format!("\"web_url\":\"{}\",", escape_json(&self.web_url)));
         out.push_str(&format!(
@@ -1270,6 +1273,14 @@ a{color:var(--blue)}
       <span id="portsMsg" class="sub"></span>
     </div>
     <small class="muted">Saved to <code id="configPath">…</code>. TCP and UDP must differ. Changing ports restarts the agent and reconnects peers to the new seed port.</small>
+    <div id="ufwBox" style="display:none;margin-top:12px">
+      <label class="k" for="ufwCmd">Linux firewall rule (ufw)</label>
+      <div class="row">
+        <input id="ufwCmd" readonly spellcheck="false" autocomplete="off" style="flex:1;min-width:220px">
+        <button onclick="copyUfw()">Copy</button>
+      </div>
+      <small class="muted">Run this once in a terminal to allow the BeamMMO P2P port range through ufw. <span id="ufwMsg" class="sub"></span></small>
+    </div>
   </section>
   <section class="panel" id="bootstrapPanel">
     <h2>Bootstrap &amp; internet</h2>
@@ -1362,19 +1373,24 @@ function levelIdFromMap(map) {
   return match ? match[1] : '';
 }
 
-async function copyText(text, label) {
+async function copyText(text, label, messageId = 'bootMsg') {
   try {
     await navigator.clipboard.writeText(text);
-    $('bootMsg').textContent = label + ' copied.';
+    $(messageId).textContent = label + ' copied.';
   } catch (error) {
     window.prompt('Copy ' + label + ':', text);
   }
-  setTimeout(() => { $('bootMsg').textContent = ''; }, 2500);
+  setTimeout(() => { $(messageId).textContent = ''; }, 2500);
 }
 
 function copyBootstrap() {
   const address = $('bootAddr').value;
   if (address) copyText(address, 'Bootstrap address');
+}
+
+function copyUfw() {
+  const command = $('ufwCmd').value;
+  if (command) copyText(command, 'ufw command', 'ufwMsg');
 }
 
 function initSession(d) {
@@ -1591,6 +1607,9 @@ function renderPorts(d) {
   if (!portsDirty && document.activeElement !== tcp) tcp.value = Number(d.p2p_port || 0);
   if (!portsDirty && document.activeElement !== udp) udp.value = Number(d.p2p_udp_port || 0);
   $('configPath').textContent = d.config_path || 'config file';
+  const ufw = String(d.ufw_command || '');
+  $('ufwBox').style.display = ufw ? '' : 'none';
+  $('ufwCmd').value = ufw;
 }
 
 async function applyPorts() {
@@ -1832,6 +1851,20 @@ mod tests {
     }
 
     #[test]
+    fn ufw_rule_is_rendered_with_a_copy_control() {
+        let dashboard = Dashboard {
+            ufw_command: "sudo ufw allow 41200:41299/tcp".into(),
+            ..Dashboard::default()
+        };
+        assert!(dashboard
+            .to_json()
+            .contains("\"ufw_command\":\"sudo ufw allow 41200:41299/tcp\""));
+        for needle in ["id=\"ufwBox\"", "id=\"ufwCmd\"", "copyUfw()", "d.ufw_command"] {
+            assert!(PAGE.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[test]
     fn json_u64_parses_bandwidth_numbers() {
         assert_eq!(
             json_u64(br#"{"upload_bps": 131072}"#, "upload_bps"),
@@ -1899,5 +1932,6 @@ mod tests {
         ] {
             assert!(json.contains(key), "missing {key} in {json}");
         }
+        assert!(json.contains("\"ufw_command\":\"\""), "{json}");
     }
 }
