@@ -66,6 +66,8 @@ fn spawn_agent_on(name: &str, map: Option<&str>, extra: &[&str]) -> AgentProc {
         "--no-bt-dht",
         "--no-config",
         "--no-web",
+        // Tests that pass --web-port must never pop up a browser window.
+        "--no-browser",
         "--no-band-adaptation",
         "--no-auto-render",
         "--max-render-cars",
@@ -1066,6 +1068,43 @@ fn web_dashboard_serves_page_and_status_json() {
 
     let missing = http_get(address, "/nope");
     assert!(missing.contains("not found"));
+}
+
+/// The dashboard Quit button stops the agent cleanly (exit status 0), but
+/// only with its header: a blind cross-site POST is refused.
+#[test]
+fn dashboard_quit_stops_the_agent() {
+    let mut host = spawn_agent("Alice", &["--host", "--web-port", "0", "--no-browser"]);
+    let url = host.web_url.clone().expect("web url");
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    // The agent may advertise its LAN address; quit is loopback-only.
+    let port = address.rsplit(':').next().expect("port");
+    let local = format!("127.0.0.1:{port}");
+
+    assert!(http_get(&local, "/api/quit").contains("\"allowed\":true"));
+    let refused = http_post(&local, "/api/quit", "");
+    assert!(refused.contains("only accepted"), "quit without header: {refused}");
+    assert!(host.child.try_wait().expect("try_wait").is_none());
+
+    let mut stream = TcpStream::connect(&local).expect("connect web ui");
+    stream
+        .write_all(
+            b"POST /api/quit HTTP/1.1\r\nHost: localhost\r\nX-BeamMMO: quit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .expect("send quit");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read quit");
+    assert!(response.contains("202 Accepted"), "quit: {response}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = host.child.try_wait().expect("try_wait") {
+            assert!(status.success(), "agent exit status: {status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "agent did not exit after quit");
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Real UDP sockets: two agents should discover each other through the seed and

@@ -225,6 +225,31 @@ impl RoutingTable {
         out.into_iter().map(|(_, id, key)| (id, key)).collect()
     }
 
+    /// Up to `count` known contacts closest to `target` on the ground
+    /// ([`key_distance_sq_m`]), nearest first. Unlike [`Self::closest`] this
+    /// finds neighbours just across a Z-order cell boundary, whose keys are
+    /// far apart in XOR. O(n) selection plus a sort of the `count` kept.
+    pub fn closest_geo(&self, target: u64, count: usize, earth: bool) -> Vec<(PeerId, u64)> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<(f64, PeerId, u64)> = self
+            .keys
+            .iter()
+            .filter(|(id, _)| **id != local_id_placeholder())
+            .map(|(id, key)| (key_distance_sq_m(target, *key, earth), *id, *key))
+            .collect();
+        let by_distance = |a: &(f64, PeerId, u64), b: &(f64, PeerId, u64)| {
+            a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+        };
+        if out.len() > count {
+            out.select_nth_unstable_by(count - 1, by_distance);
+            out.truncate(count);
+        }
+        out.sort_by(by_distance);
+        out.into_iter().map(|(_, id, key)| (id, key)).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.keys.len()
     }
@@ -365,6 +390,32 @@ pub fn base_cell_m(key: u64, earth: bool) -> (f64, f64) {
     let x_m = 360.0 / steps * M_PER_DEG * lat.to_radians().cos().abs();
     let y_m = 180.0 / steps * M_PER_DEG;
     (x_m, y_m)
+}
+
+/// Squared ground distance in metres between two location keys.
+///
+/// Map-local keys are 1 cm squares. Earth keys are scaled by the cosine of
+/// their mean latitude (an equirectangular approximation: plenty for ranking
+/// neighbours) and wrap at the antimeridian. Squared, so callers that only
+/// compare distances need no square root.
+pub fn key_distance_sq_m(a: u64, b: u64, earth: bool) -> f64 {
+    let (ax, ay) = split_key(a);
+    let (bx, by) = split_key(b);
+    let mut dx = ax.abs_diff(bx) as f64;
+    let dy = ay.abs_diff(by) as f64;
+    if !earth {
+        let dx = dx * LOCAL_CELL_M;
+        let dy = dy * LOCAL_CELL_M;
+        return dx * dx + dy * dy;
+    }
+    let steps = 4_294_967_296.0;
+    // Longitude wraps: the short way round may cross the antimeridian.
+    dx = dx.min(steps - dx);
+    let mean_y = (ay as f64 + by as f64) / 2.0 + 0.5;
+    let lat = 90.0 - mean_y / steps * 180.0;
+    let dx = dx * 360.0 / steps * M_PER_DEG * lat.to_radians().cos().abs();
+    let dy = dy * 180.0 / steps * M_PER_DEG;
+    dx * dx + dy * dy
 }
 
 /// Minimum number of distinct players the neighbour search tries to cover.
@@ -680,5 +731,53 @@ mod tests {
         }
         assert_eq!(t.len(), K + 4);
         assert!(t.closest(1, 100).len() <= K);
+    }
+
+    #[test]
+    fn local_key_distance_is_in_centimetre_cells() {
+        let a = join_key(1 << 31, 1 << 31);
+        let b = join_key((1 << 31) + 300, (1 << 31) + 400);
+        // 300 x 400 cells of 1 cm: a 3 m by 4 m right triangle.
+        assert!((key_distance_sq_m(a, b, false) - 25.0).abs() < 1e-9);
+        assert_eq!(key_distance_sq_m(a, a, false), 0.0);
+    }
+
+    #[test]
+    fn earth_key_distance_wraps_at_the_antimeridian() {
+        let equator = 1u32 << 31;
+        let west = join_key(0, equator);
+        let east = join_key(u32::MAX, equator);
+        // One cell apart the short way round, not the whole planet.
+        assert!(key_distance_sq_m(west, east, true).sqrt() < 0.02);
+    }
+
+    #[test]
+    fn earth_key_distance_shrinks_east_west_towards_the_poles() {
+        let step = 1u32 << 20;
+        let at = |y: u32| {
+            key_distance_sq_m(join_key(0, y), join_key(step, y), true).sqrt()
+        };
+        let equator = at(1 << 31);
+        let sixty_north = at(((90.0 - 60.0) / 180.0 * 4_294_967_296.0) as u32);
+        assert!((sixty_north / equator - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn geo_closest_finds_the_neighbour_across_a_cell_boundary() {
+        // We sit just left of the x = 2^31 boundary (the top bit of the key).
+        let here = join_key((1 << 31) - 1, 1 << 31);
+        let mut t = RoutingTable::new();
+        t.set_local(here);
+        // 1 cm away but across the boundary: XOR-far.
+        let across = join_key(1 << 31, 1 << 31);
+        t.upsert(id(1), across, 1);
+        // Same side of the boundary but metres away: XOR-near.
+        for n in 0..K as u32 {
+            t.upsert(id(10 + n as u8), join_key((1 << 31) - 1000 - n, 1 << 31), 1);
+        }
+        assert!(t.closest(here, K).iter().all(|(peer, _)| *peer != id(1)));
+        let geo = t.closest_geo(here, K, false);
+        assert_eq!(geo.len(), K);
+        assert_eq!(geo[0].0, id(1));
     }
 }

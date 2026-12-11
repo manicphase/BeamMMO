@@ -90,6 +90,7 @@ def start_agent():
     proc = subprocess.Popen(
         [
             AGENT,
+            "--no-browser",
             "--host",
             "--name",
             "Alice",

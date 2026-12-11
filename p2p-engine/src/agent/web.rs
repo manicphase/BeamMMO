@@ -47,6 +47,8 @@ pub enum DashboardAction {
         target_fps: u32,
     },
     SetSimplifyRemote(bool),
+    /// Say goodbye to peers and exit the agent.
+    Quit,
 }
 
 pub type Actions = Arc<Mutex<VecDeque<DashboardAction>>>;
@@ -180,6 +182,8 @@ pub struct MapRow {
     pub key: String,
     /// Players announced for the public swarm; `None` until known.
     pub players: Option<u32>,
+    /// Announced `ip:port` addresses behind `players` (dashboard tooltip).
+    pub addresses: Vec<String>,
     /// True when this is the map the running game reports.
     pub current: bool,
 }
@@ -223,12 +227,19 @@ impl MapsInfo {
                 Some(players) => players.to_string(),
                 None => "null".to_string(),
             };
+            let addresses = row
+                .addresses
+                .iter()
+                .map(|address| format!("\"{}\"", escape_json(address)))
+                .collect::<Vec<_>>()
+                .join(",");
             out.push_str(&format!(
-                "{{\"id\":\"{}\",\"label\":\"{}\",\"key\":\"{}\",\"players\":{},\"current\":{}}}",
+                "{{\"id\":\"{}\",\"label\":\"{}\",\"key\":\"{}\",\"players\":{},\"addresses\":[{}],\"current\":{}}}",
                 escape_json(&row.id),
                 escape_json(&row.label),
                 escape_json(&row.key),
                 players,
+                addresses,
                 row.current
             ));
         }
@@ -668,6 +679,16 @@ pub fn start(
     Some(address)
 }
 
+/// The request came from this computer: over loopback, or to one of our own
+/// addresses from that same address (the dashboard is opened at the LAN IP
+/// when it listens on every interface).
+fn same_machine(stream: &TcpStream) -> bool {
+    match (stream.peer_addr(), stream.local_addr()) {
+        (Ok(peer), Ok(local)) => peer.ip().is_loopback() || peer.ip() == local.ip(),
+        _ => false,
+    }
+}
+
 fn handle_client(
     mut stream: TcpStream,
     dashboard: Arc<Mutex<Dashboard>>,
@@ -985,6 +1006,52 @@ fn handle_client(
                 head_only,
             )
         }
+        ("GET" | "HEAD", "/api/quit") => {
+            // Lets the page show its Quit button only where it would work.
+            let body = if same_machine(&stream) {
+                &br#"{"allowed":true}"#[..]
+            } else {
+                &br#"{"allowed":false}"#[..]
+            };
+            respond(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body,
+                head_only,
+            )
+        }
+        ("POST", "/api/quit") => {
+            // Stopping the agent is for the person at this machine only: not
+            // other LAN hosts (the dashboard listens on every interface), and
+            // not a web page's blind cross-site POST, which cannot add a
+            // custom header without a CORS preflight we never answer.
+            let local = same_machine(&stream);
+            let header_ok = header.lines().any(|line| {
+                line.split_once(':').is_some_and(|(name, value)| {
+                    name.trim().eq_ignore_ascii_case("x-beammmo") && value.trim() == "quit"
+                })
+            });
+            if !local || !header_ok {
+                return respond(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"quit is only accepted from this computer's own dashboard"}"#,
+                    head_only,
+                );
+            }
+            if let Ok(mut queue) = actions.lock() {
+                queue.push_back(DashboardAction::Quit);
+            }
+            respond(
+                &mut stream,
+                "202 Accepted",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+                head_only,
+            )
+        }
         ("POST", "/api/maps/refresh") => {
             if let Ok(mut queue) = actions.lock() {
                 queue.push_back(DashboardAction::RefreshMaps);
@@ -1176,6 +1243,10 @@ const PAGE: &str = r#"<!doctype html>
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 header{padding:18px 22px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:14px;align-items:baseline}
 h1{font-size:19px;margin:0;letter-spacing:.4px}
+.addrs{cursor:help;text-decoration:underline dotted}
+.quit{margin-left:auto;background:transparent;color:var(--red);border:1px solid var(--red);border-radius:6px;padding:4px 12px;font:inherit;font-size:12px;cursor:pointer}
+.quit:hover{background:var(--red);color:var(--bg)}
+.quit:disabled{opacity:.5;cursor:default}
 h2{font-size:13px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);margin:0 0 10px}
 .badge{border:1px solid var(--line);border-radius:999px;padding:2px 9px;color:var(--dim);font-size:12px}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green);margin-right:6px}
@@ -1230,6 +1301,7 @@ a{color:var(--blue)}
   <span class="badge" id="mode">…</span>
   <span class="badge" id="uptime">…</span>
   <span class="badge"><span class="dot" id="live"></span><span id="liveText">connecting</span></span>
+  <button class="quit" id="quitBtn" onclick="quitAgent()" title="Disconnect from peers and stop the BeamMMO agent">Quit BeamMMO</button>
 </header>
 <main>
   <section class="cards" id="cards"></section>
@@ -1425,7 +1497,7 @@ function renderMaps(d) {
   $('mapsRefresh').disabled = !enabled || running;
   // Rebuild the table only when a count or the running map changes; the
   // status poll runs every second but DHT scans are minutes apart.
-  const signature = enabled + '|' + rows.map(r => `${r.id}:${r.players === null || r.players === undefined ? '?' : r.players}:${r.current ? 1 : 0}`).join(',');
+  const signature = enabled + '|' + rows.map(r => `${r.id}:${r.players === null || r.players === undefined ? '?' : r.players}:${r.current ? 1 : 0}:${(r.addresses || []).join(';')}`).join(',');
   if ($('maps').innerHTML === '' || signature !== mapsSignature) {
     mapsSignature = signature;
     const head = '<tr><th>Map</th><th>Public swarm key</th><th>Public players</th></tr>';
@@ -1434,10 +1506,45 @@ function renderMaps(d) {
       const value = unknown ? (enabled ? '…' : '—') : Number(r.players);
       const cls = unknown ? 'muted' : (Number(r.players) > 0 ? 'ok' : 'muted');
       const tag = r.current ? ' <span class="tag blue">running</span>' : '';
-      return `<tr><td title="${esc(r.id)}">${esc(r.label)}${tag}</td><td><code>${esc(r.key)}</code></td><td class="${cls}" title="Peers announcing ${esc(r.key)} on the public Mainline DHT">${value}</td></tr>`;
+      // Hover: the announced addresses behind the count (capped for size).
+      const addresses = r.addresses || [];
+      const shown = addresses.slice(0, 40);
+      const more = addresses.length > shown.length ? `\n… and ${addresses.length - shown.length} more` : '';
+      const tip = addresses.length
+        ? `Announcing ${r.key} on the public Mainline DHT:\n${shown.join('\n')}${more}`
+        : `Peers announcing ${r.key} on the public Mainline DHT`;
+      return `<tr><td title="${esc(r.id)}">${esc(r.label)}${tag}</td><td><code>${esc(r.key)}</code></td><td class="${cls}${addresses.length ? ' addrs' : ''}" title="${esc(tip)}">${value}</td></tr>`;
     }).join('');
   }
   return {enabled, known, total: Number(maps.total || 0)};
+}
+
+let agentStopped = false;
+// Quit is accepted from this computer only; viewing another machine's
+// dashboard over the LAN (e.g. http://192.168.0.15:8430/) hides the button.
+$('quitBtn').hidden = true;
+fetch('/api/quit', {cache: 'no-store'})
+  .then(response => response.json())
+  .then(info => { $('quitBtn').hidden = !info.allowed; })
+  .catch(() => {});
+async function quitAgent() {
+  if (!confirm('Stop BeamMMO? Other players will see your car leave.')) return;
+  const button = $('quitBtn');
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/quit', {method: 'POST', headers: {'X-BeamMMO': 'quit'}});
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || response.statusText);
+    }
+    agentStopped = true;
+    button.textContent = 'Stopped';
+    $('liveText').textContent = 'stopped · you can close this tab';
+    $('live').classList.add('stale');
+  } catch (error) {
+    button.disabled = false;
+    alert('Could not stop BeamMMO: ' + error.message);
+  }
 }
 
 async function refreshMaps() {
@@ -1819,6 +1926,7 @@ function render(d) {
 }
 
 async function refresh() {
+  if (agentStopped) return;
   try {
     const response = await fetch('/api/status', {cache: 'no-store'});
     if (!response.ok) throw new Error(response.status);
@@ -1838,6 +1946,26 @@ setInterval(refresh, 1000);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_rows_carry_their_announced_addresses() {
+        let info = MapsInfo {
+            rows: vec![MapRow {
+                id: "italy".into(),
+                label: "Italy".into(),
+                key: "italy_public".into(),
+                players: Some(2),
+                addresses: vec!["203.0.113.10:4100".into(), "[2001:db8::1]:51413".into()],
+                current: false,
+            }],
+            ..MapsInfo::default()
+        };
+        let json = info.to_json();
+        assert!(json.contains(
+            r#""players":2,"addresses":["203.0.113.10:4100","[2001:db8::1]:51413"]"#
+        ));
+        assert!(serde_json::from_str::<serde_json::Value>(&json).is_ok());
+    }
 
     #[test]
     fn json_escaping_is_safe() {
@@ -1890,6 +2018,7 @@ mod tests {
                     label: "Italy".into(),
                     key: "italy_public".into(),
                     players: Some(3),
+                    addresses: Vec::new(),
                     current: true,
                 },
                 MapRow {
@@ -1897,6 +2026,7 @@ mod tests {
                     label: "Utah".into(),
                     key: "utah_public".into(),
                     players: None,
+                    addresses: Vec::new(),
                     current: false,
                 },
             ],

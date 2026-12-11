@@ -1,6 +1,6 @@
 [package]
 name = "p2p-netcode"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 rust-version = "1.75"
 description = "Distance + bandwidth aware peer-to-peer netcode engine for BeamNG (BeamMP-inspired)"

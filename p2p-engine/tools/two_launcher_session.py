@@ -98,7 +98,7 @@ def recv_frame(sock, timeout=5.0):
 
 def start_agent(args):
     proc = subprocess.Popen(
-        [AGENT] + args,
+        [AGENT, "--no-browser"] + args,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

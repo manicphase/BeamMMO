@@ -1077,6 +1077,9 @@ pub struct CensusSnapshot {
     pub responses: u64,
     /// One count per target, in spawn order; `None` before the first scan.
     pub counts: Vec<Option<usize>>,
+    /// The announced addresses behind each count, sorted; same order as
+    /// `counts`, empty before the first scan.
+    pub peers: Vec<Vec<SocketAddr>>,
     /// Non-empty when the scan could not run or got no answers.
     pub note: String,
 }
@@ -1163,6 +1166,7 @@ pub fn spawn_census(targets: Vec<CensusTarget>) -> CensusHandle {
                     s.queries = report.queries;
                     s.responses = report.responses;
                     s.counts = report.counts.into_iter().map(Some).collect();
+                    s.peers = report.peers;
                     s.note = report.note;
                 }
                 // A refresh requested while this scan was running is
@@ -1480,6 +1484,18 @@ impl Census {
 
     /// Merge this scan's peers into the retention window and return one
     /// count per target.
+    /// The addresses behind the current counts (after `merge_counts`).
+    fn retained_peers(&self) -> Vec<Vec<SocketAddr>> {
+        self.retained
+            .iter()
+            .map(|retained| {
+                let mut peers: Vec<SocketAddr> = retained.keys().copied().collect();
+                peers.sort_unstable();
+                peers
+            })
+            .collect()
+    }
+
     fn merge_counts(&mut self, now: u64) -> Vec<usize> {
         let mut counts = Vec::with_capacity(self.targets.len());
         for (lookup, retained) in self.lookups.iter().zip(self.retained.iter_mut()) {
@@ -1524,6 +1540,7 @@ impl Census {
         if self.nodes.is_empty() {
             return CensusReport {
                 counts: self.merge_counts(epoch_ms()),
+                peers: self.retained_peers(),
                 nodes: 0,
                 queries: 0,
                 responses: 0,
@@ -1535,6 +1552,7 @@ impl Census {
         if v4.is_none() && v6.is_none() {
             return CensusReport {
                 counts: self.merge_counts(epoch_ms()),
+                peers: self.retained_peers(),
                 nodes: self.nodes.len(),
                 queries: 0,
                 responses: 0,
@@ -1589,6 +1607,7 @@ impl Census {
         let counts = self.merge_counts(epoch_ms());
         CensusReport {
             counts,
+            peers: self.retained_peers(),
             nodes: self.nodes.len(),
             queries: self.queries,
             responses: self.responses,
@@ -1600,6 +1619,7 @@ impl Census {
 #[derive(Debug)]
 struct CensusReport {
     counts: Vec<usize>,
+    peers: Vec<Vec<SocketAddr>>,
     nodes: usize,
     queries: u64,
     responses: u64,
@@ -2008,6 +2028,8 @@ mod tests {
             .peers
             .insert(addr("203.0.113.10:4100"));
         assert_eq!(census.merge_counts(1_000), vec![1]);
+        // The dashboard tooltip lists exactly the addresses behind the count.
+        assert_eq!(census.retained_peers(), vec![vec![addr("203.0.113.10:4100")]]);
         // A later scan that misses the peer keeps it inside the window.
         census.lookups[0].peers.clear();
         assert_eq!(census.merge_counts(1_000 + CENSUS_RETAIN_MS), vec![1]);
@@ -2015,6 +2037,7 @@ mod tests {
             census.merge_counts(1_000 + CENSUS_RETAIN_MS + 1),
             vec![0]
         );
+        assert_eq!(census.retained_peers(), vec![Vec::<SocketAddr>::new()]);
     }
 
     #[test]

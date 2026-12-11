@@ -285,7 +285,7 @@ P2P_UDP_ENDPOINT=192.168.1.5:30816
 GAME_PORT=30814
 WEB_URL=http://127.0.0.1:8420/
 PEER_CACHE=/home/you/.cache/beammo/peers-....cache (3 remembered peer(s))
-  upload        : 262144 B/s target (87381 per radius)
+  upload        : 393216 B/s target (131072 per radius)
   download      : 1048576 B/s target (349525 per radius)
   radii         : up 150/650/1600 m · down 150/650/1600 m
 ```
@@ -497,7 +497,7 @@ with `POST /api/admin/revoke {"name":"alice"}`.
 | `--private`, `--hide-ip` | off | Relay every peer frame via the seed, advertise no endpoint (requires `--seed`). |
 | `--hub-token <TOKEN>` | env `BEAM_HUB_TOKEN` | Private-proxy account token. Prefer the env var so it is not in `ps`. |
 | `--verbose`, `-v` | off | Log peer discovery, activations and a 10 s status line. |
-| `--upload-bps <BYTES/SEC>` | `262144` | Upload target; one third per upload radius. |
+| `--upload-bps <BYTES/SEC>` | `393216` (`1048576` with `--seed-only`) | Upload target; one third per upload radius. Sized for slow European VDSL/cable uploads; saved configs still on the old 262144 move to it. |
 | `--download-bps <BYTES/SEC>` | `1048576` | Download target; one third per download radius. |
 | `--bandwidth <BYTES/SEC>` | alias | Backwards-compatible alias for `--upload-bps`. |
 | `--upload-radii <RT,LF,G>` | `150,650,1600` | Initial upload radii in metres. |

@@ -1625,3 +1625,133 @@ fn two_symmetric_nat_players_fall_back_to_a_volunteer_relay() {
     assert!(nodes[0].stats().relay_forwarded > 0);
     assert!(got_app(&events, pid(403), 4_000));
 }
+
+/// A clean exit (dashboard Quit) says Bye: neighbours drop the leaver at once
+/// instead of rendering its car until the silence timeout.
+#[test]
+fn leaving_peer_is_dropped_by_neighbours_immediately() {
+    let net = InMemoryNetwork::new();
+    let session = session_id("leave");
+    let seed = spawn(
+        &net,
+        100,
+        session,
+        b"seed",
+        Vec3::ZERO,
+        vec![],
+        true,
+        NodeConfig::new(session),
+    );
+    let a = spawn(
+        &net,
+        1,
+        session,
+        b"A",
+        Vec3::ZERO,
+        vec![b"seed".to_vec()],
+        false,
+        NodeConfig::new(session),
+    );
+    let b = spawn(
+        &net,
+        2,
+        session,
+        b"B",
+        Vec3::new(30.0, 0.0, 0.0),
+        vec![b"seed".to_vec()],
+        false,
+        NodeConfig::new(session),
+    );
+    let mut nodes = vec![seed, a, b];
+    run(&mut nodes, 0, 3000, 50);
+    assert!(nodes[2].peer_snapshot(pid(1)).is_some(), "B should know A");
+
+    let mut a = nodes.remove(1);
+    assert!(a.leave() >= 2, "A tells the seed and B");
+    let _ = a.tick(3050);
+    drop(a);
+
+    // Far shorter than any silence timeout.
+    let events = run(&mut nodes, 3050, 3250, 50);
+    assert!(
+        events.iter().any(|(at, event)| *at == pid(2)
+            && matches!(event, NodeEvent::Disconnected { id, .. } if *id == pid(1))),
+        "B should see A leave"
+    );
+    assert!(nodes[1].peer_snapshot(pid(1)).is_none());
+}
+
+/// A crowd: 200 players over 600 m x 600 m around the seed. A newcomer far
+/// away drives into one corner of it. Gossip hands out the descriptors
+/// nearest to the asker (not an arbitrary 32 of them), so within a few gossip
+/// rounds it is connected to the players actually around it, its candidate
+/// map stays bounded, and nobody far from it is kept as a plain candidate.
+#[test]
+fn newcomer_driving_into_a_crowd_finds_its_nearest_neighbours() {
+    let net = InMemoryNetwork::new();
+    let session = session_id("crowd");
+    // A hub-sized seed: at the 96 KB/s player default, 200 neighbours swamp
+    // its reliable backlog and bootstrap answers are dropped (a separate
+    // hotspot problem; this test is about which peers gossip hands out).
+    let mut seed_config = NodeConfig::new(session);
+    seed_config.upload_bps = 4 * 1024 * 1024;
+    let seed = spawn(
+        &net,
+        1,
+        session,
+        b"seed",
+        Vec3::ZERO,
+        vec![],
+        true,
+        seed_config,
+    );
+    let mut nodes = vec![seed];
+    let mut crowd: Vec<(PeerId, Vec3)> = Vec::new();
+    for i in 0..200u64 {
+        // Deterministic spread: a 20 x 10 grid, 30 m x 60 m apart, jittered.
+        let x = -300.0 + (i % 20) as f32 * 30.0 + (i * 7 % 11) as f32;
+        let y = -300.0 + (i / 20) as f32 * 60.0 + (i * 13 % 17) as f32;
+        let position = Vec3::new(x, y, 0.0);
+        crowd.push((pid(1000 + i), position));
+        nodes.push(spawn(
+            &net,
+            1000 + i,
+            session,
+            format!("C{i}").as_bytes(),
+            position,
+            vec![b"seed".to_vec()],
+            false,
+            NodeConfig::new(session),
+        ));
+    }
+    let newcomer = pid(5);
+    nodes.push(spawn(
+        &net,
+        5,
+        session,
+        b"NEW",
+        Vec3::new(9000.0, 0.0, 0.0),
+        vec![b"seed".to_vec()],
+        false,
+        NodeConfig::new(session),
+    ));
+    run(&mut nodes, 0, 6000, 50);
+
+    let target = Vec3::new(280.0, 280.0, 0.0);
+    nodes.last_mut().unwrap().set_position(target);
+    run(&mut nodes, 6050, 20000, 50);
+
+    let node = nodes.last().unwrap();
+    let mut by_distance = crowd.clone();
+    by_distance.sort_by(|a, b| a.1.distance(target).total_cmp(&b.1.distance(target)));
+    let nearest: Vec<PeerId> = by_distance.iter().take(8).map(|(id, _)| *id).collect();
+    let connected = nearest
+        .iter()
+        .filter(|id| node.peer_snapshot(**id).is_some())
+        .count();
+    assert_eq!(connected, 8, "newcomer connected to {connected} of its 8 nearest");
+    assert!(nearest.iter().all(|id| is_active(node, *id)), "nearest are active");
+    let stats = node.stats();
+    assert!(stats.active <= 32 + 64, "active {}", stats.active);
+    assert!(stats.candidates <= 4096, "candidates {}", stats.candidates);
+}

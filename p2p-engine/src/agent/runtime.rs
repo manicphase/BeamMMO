@@ -386,6 +386,9 @@ struct Agent {
     explicit_public: bool,
     now: u64,
     pending_restart: Option<(String, String)>,
+    /// Set by the dashboard's Quit button; the main loop then says goodbye
+    /// to peers and returns, which ends the process.
+    quit_requested: bool,
     beammp_launcher: String,
     beammp_state: String,
     beammp_proc: Option<std::process::Child>,
@@ -495,7 +498,7 @@ impl Agent {
         let mut node_config = NodeConfig::new(session);
         node_config.upload_radii = cfg.upload_radii();
         node_config.download_radii = cfg.download_radii();
-        node_config.upload_bps = cfg.upload_bps;
+        node_config.upload_bps = cfg.effective_upload_bps();
         node_config.download_bps = cfg.download_bps;
         node_config.band = cfg.band_config();
         node_config.max_connections = cfg.max_connections;
@@ -600,7 +603,7 @@ impl Agent {
             relay_hubs: cfg.relay_endpoints(),
             upload_radii: cfg.upload_radii(),
             download_radii: cfg.download_radii(),
-            upload_bps: cfg.upload_bps,
+            upload_bps: cfg.effective_upload_bps(),
             download_bps: cfg.download_bps,
             ..Dashboard::default()
         }));
@@ -804,8 +807,8 @@ impl Agent {
         }
         println!(
             "  upload        : {} B/s target ({} per radius)",
-            cfg.upload_bps,
-            cfg.upload_bps / 3
+            cfg.effective_upload_bps(),
+            cfg.effective_upload_bps() / 3
         );
         println!(
             "  download      : {} B/s target ({} per radius)",
@@ -935,6 +938,7 @@ impl Agent {
             explicit_public,
             now: 0,
             pending_restart: None,
+            quit_requested: false,
             beammp_launcher,
             beammp_state,
             beammp_proc: None,
@@ -983,6 +987,7 @@ impl Agent {
                 label: map.label.to_string(),
                 key: crate::agent::maps::public_key(map.id),
                 players: None,
+                addresses: Vec::new(),
                 current: map.id == current,
             });
         }
@@ -1001,8 +1006,13 @@ impl Agent {
                     info.updated_age_ms = now.saturating_sub(snapshot.finished_epoch_ms);
                 }
                 let mut total = 0u32;
-                for (row, count) in info.rows.iter_mut().zip(snapshot.counts.iter()) {
+                for (index, (row, count)) in
+                    info.rows.iter_mut().zip(snapshot.counts.iter()).enumerate()
+                {
                     row.players = count.map(|count| count as u32);
+                    if let Some(peers) = snapshot.peers.get(index) {
+                        row.addresses = peers.iter().map(|addr| addr.to_string()).collect();
+                    }
                     total = total.saturating_add(row.players.unwrap_or(0));
                 }
                 info.total = total;
@@ -1314,6 +1324,24 @@ impl Agent {
         dashboard.cache_loaded = self.cache_loaded;
     }
 
+    /// Clean exit: Bye to every peer (they drop our cars at once instead of
+    /// waiting out the silence timeout), a few ticks to flush it, and a last
+    /// peer-cache save. Returning from `run` ends the process with status 0.
+    fn shutdown(&mut self, start: Instant) -> Result<(), String> {
+        let told = self.node.leave();
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(20));
+            self.now = start.elapsed().as_millis() as u64;
+            let _ = self.node.tick(self.now);
+        }
+        if self.cache_path.is_some() {
+            self.save_peer_cache();
+        }
+        self.log(format!("stopped: said goodbye to {told} peer(s)"));
+        println!("BeamMMO stopped.");
+        Ok(())
+    }
+
     fn run(mut self) -> Result<(), String> {
         let start = Instant::now();
         let mut next_status = 10_000u64;
@@ -1331,6 +1359,9 @@ impl Agent {
                 self.apply_nat_report(report);
             }
             self.handle_dashboard_actions();
+            if self.quit_requested {
+                return self.shutdown(start);
+            }
             let found: Vec<std::net::SocketAddr> = self
                 .bt_dht
                 .as_ref()
@@ -1386,6 +1417,7 @@ impl Agent {
                 self.next_location_announce = self.now + 5_000;
                 self.refresh_all_peer_node_positions();
                 if let Some(key) = self.local_location_key() {
+                    self.node.set_earth_keys(self.local_anchor.is_some());
                     self.node.set_location_key(key);
                     let b64 = Self::location_key_base64(key);
                     // Locate is a flood-limited routing hint: send it only
@@ -1651,6 +1683,10 @@ impl Agent {
                     }
                     self.log(format!("player name: {name}; restarting"));
                     self.pending_restart = Some((self.cfg.key.clone(), self.cfg.map.clone()));
+                }
+                web::DashboardAction::Quit => {
+                    self.log("quit requested from the dashboard");
+                    self.quit_requested = true;
                 }
                 web::DashboardAction::LaunchBeamMp => {
                     self.launch_beammp();
@@ -2469,7 +2505,7 @@ impl Agent {
         let mut nc = NodeConfig::new(session);
         nc.upload_radii = self.cfg.upload_radii();
         nc.download_radii = self.cfg.download_radii();
-        nc.upload_bps = self.cfg.upload_bps;
+        nc.upload_bps = self.cfg.effective_upload_bps();
         nc.download_bps = self.cfg.download_bps;
         nc.band = self.cfg.band_config();
         nc.max_connections = self.cfg.max_connections;
@@ -3615,7 +3651,11 @@ impl Agent {
             if self.max_render_cars > 0 && self.rendered_cars() >= self.max_render_cars as usize {
                 return;
             }
-            if !self.local_positions.is_empty() {
+            // Between the local Os and its first Zp there is no position frame
+            // yet, but the player exists: `local_game_position` then falls back
+            // to the spawn position. Skipping the check in that window spawned
+            // remote cars on top of the player.
+            if !self.local_positions.is_empty() || self.local_player_spawned {
                 let local_position = self.local_game_position();
                 let too_close = self
                     .remotes

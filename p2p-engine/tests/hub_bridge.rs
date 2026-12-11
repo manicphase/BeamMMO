@@ -133,6 +133,7 @@ fn public_hub_registers_private_proxy_and_can_revoke_it() {
             "--web-port",
             "0",
             "--no-web",
+            "--no-browser",
             "--no-port-forward",
             "--no-peer-cache",
             "--no-config",

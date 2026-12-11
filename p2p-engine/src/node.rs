@@ -57,6 +57,14 @@ const MAX_CONNECTS_PER_TICK: usize = 16;
 const REVERSE_ROUTE_TTL_MS: u64 = 60_000;
 const MAX_REVERSE_ROUTES: usize = 4096;
 const MAX_CANDIDATES: usize = 4096;
+/// When the candidate map is full, drop this many of the farthest at once so
+/// the distance scan runs once per batch, not on every insert.
+const CANDIDATE_EVICT_BATCH: usize = MAX_CANDIDATES / 8;
+/// Plain gossip candidates farther than this multiple of our gossip radius
+/// are forgotten: we would never dial them. The margin keeps a candidate
+/// alive while the radius breathes or we drive along the edge.
+const CANDIDATE_FAR_FACTOR: f32 = 2.0;
+const CANDIDATE_PRUNE_INTERVAL_MS: u64 = 1_000;
 const MAX_RELAYS_PER_TICK: usize = 256;
 /// UDP probe cadence per peer.
 const FAST_PROBE_INTERVAL_MS: u64 = 5_000;
@@ -209,7 +217,9 @@ impl Default for NodeConfig {
             upload_radii: Radii::default(),
             download_radii: Radii::default(),
             rates: UpdateRates::default(),
-            upload_bps: 96 * 1024,
+            // Same as the agent default (`DEFAULT_UPLOAD_BPS`), so library
+            // users and simulations see the budget real players run with.
+            upload_bps: 384 * 1024,
             download_bps: 384 * 1024,
             band: BandConfig::default(),
             burst_bytes: 32 * 1024,
@@ -277,6 +287,10 @@ pub struct NodeStats {
     pub lowfreq: usize,
     pub gossip: usize,
     pub candidates: usize,
+    /// Candidates dropped (farthest first) to keep the map under its cap.
+    pub candidates_evicted: u64,
+    /// Plain gossip candidates forgotten for being far outside our radius.
+    pub candidates_pruned_far: u64,
     /// Peers whose traffic currently travels through a relay hub.
     pub relayed: usize,
     /// Peers using the relay-only private proxy.
@@ -601,9 +615,17 @@ pub struct Node {
     config: NodeConfig,
     position: Vec3,
     location_key: u64,
+    /// Location keys are Earth lat/lon cells rather than 1 cm map-local
+    /// cells; only changes how key distances convert to metres.
+    earth_keys: bool,
+    next_candidate_prune: u64,
+    /// `leave` was called: only the queued Byes go out from now on.
+    leaving: bool,
     routing: RoutingTable,
     known_keys: HashMap<PeerId, KnownKey>,
     expired_keys: u64,
+    candidates_evicted: u64,
+    candidates_pruned_far: u64,
     /// Active FindNode lookups, keyed by target: the exact location key plus
     /// the hierarchical cell targets below it.
     dht_lookups: HashMap<u64, DhtLookup>,
@@ -710,9 +732,14 @@ impl Node {
             config,
             position: Vec3::ZERO,
             location_key: 0,
+            earth_keys: false,
+            next_candidate_prune: 0,
+            leaving: false,
             routing: RoutingTable::new(),
             known_keys: HashMap::new(),
             expired_keys: 0,
+            candidates_evicted: 0,
+            candidates_pruned_far: 0,
             dht_lookups: HashMap::new(),
             locate_announcements: 0,
             locate_messages: 0,
@@ -862,6 +889,13 @@ impl Node {
         self.routing.set_local(self.location_key);
     }
 
+    /// Whether location keys are Earth lat/lon cells (`true`) or map-local
+    /// 1 cm cells. Used to turn key differences into metres when ranking
+    /// FindNode answers and candidates by ground distance.
+    pub fn set_earth_keys(&mut self, earth: bool) {
+        self.earth_keys = earth;
+    }
+
     /// Set a connected peer's key from its own position (first-hand).
     pub fn set_peer_location_key(&mut self, id: PeerId, key: Option<u64>) {
         let now = self.now;
@@ -970,6 +1004,51 @@ impl Node {
         }
         out.sort_by_key(|(key, _)| key ^ target);
         out.truncate(count.min(dht::K));
+        out
+    }
+
+    /// Our FindNode answer: half the K slots go to the XOR-closest contacts
+    /// (so iterative lookups keep Kademlia's prefix-by-prefix progress), the
+    /// rest to the contacts closest to `target` on the ground, which finds
+    /// neighbours just across a Z-order cell boundary that XOR ranks far
+    /// away. Leftover slots fall back to XOR order. `exclude` (the asker)
+    /// never takes a slot.
+    fn dht_find_node_answer(&self, target: u64, exclude: PeerId) -> Vec<(u64, PeerDescriptor)> {
+        let xor: Vec<(u64, PeerDescriptor)> = self
+            .dht_closest(target, dht::K)
+            .into_iter()
+            .filter(|(_, descriptor)| descriptor.id != exclude)
+            .collect();
+        let xor_slots = dht::K / 2;
+        let mut out: Vec<(u64, PeerDescriptor)> = xor.iter().take(xor_slots).cloned().collect();
+        // Over-ask: some contacts have a key but no dialable descriptor.
+        for (id, key) in self
+            .routing
+            .closest_geo(target & dht::KEY_MASK, dht::K * 2, self.earth_keys)
+        {
+            if out.len() >= dht::K {
+                break;
+            }
+            if id == exclude || out.iter().any(|(_, d)| d.id == id) {
+                continue;
+            }
+            let descriptor = self
+                .peers
+                .get(&id)
+                .map(|peer| &peer.descriptor)
+                .or_else(|| self.candidates.get(&id).map(|c| &c.descriptor));
+            if let Some(descriptor) = descriptor.filter(|d| !d.endpoint.is_empty()) {
+                out.push((key, descriptor.clone()));
+            }
+        }
+        for entry in xor.into_iter().skip(xor_slots) {
+            if out.len() >= dht::K {
+                break;
+            }
+            if !out.iter().any(|(_, d)| d.id == entry.1.id) {
+                out.push(entry);
+            }
+        }
         out
     }
 
@@ -1498,6 +1577,30 @@ impl Node {
         }
     }
 
+    /// Tell every connected peer we are leaving, so they drop our cars now
+    /// instead of after the silence timeout. The Byes go out on the next
+    /// `tick`; the caller should tick a few more times before exiting.
+    ///
+    /// After this the node is finished: anything else still queued is
+    /// dropped and later ticks only flush the Byes. A Hello or position
+    /// update sent after the Bye would make the peer re-add us (and render
+    /// our car again) until the silence timeout. Returns how many peers
+    /// were told.
+    pub fn leave(&mut self) -> usize {
+        let now = self.now;
+        self.leaving = true;
+        self.outbox.clear();
+        let targets: Vec<(PeerId, Endpoint)> = self
+            .peers
+            .iter()
+            .map(|(id, peer)| (*id, peer.descriptor.endpoint.clone()))
+            .collect();
+        for (id, endpoint) in &targets {
+            self.queue_control(Some(*id), endpoint.clone(), Body::Bye { reason: 0 }, now);
+        }
+        targets.len()
+    }
+
     /// Publish the latest game snapshot. It rides along with position updates at
     /// each peer's tier cadence instead of being broadcast to everyone.
     pub fn publish_state(&mut self, payload: Vec<u8>) -> u64 {
@@ -1571,6 +1674,16 @@ impl Node {
         }
         let dt = now.saturating_sub(self.last_tick).clamp(1, 1000);
         self.last_tick = now;
+
+        if self.leaving {
+            // Read and discard: answering anything would undo the Bye.
+            let _ = self.transport.poll();
+            if let Some(fast) = self.fast.as_mut() {
+                let _ = fast.poll();
+            }
+            self.flush(now, dt, &mut events);
+            return events;
+        }
 
         let inbox = self.transport.poll();
         for packet in inbox {
@@ -2634,11 +2747,7 @@ impl Node {
                 self.handle_connect(from, target, requester, ttl, now);
             }
             Body::FindNode { target } => {
-                let peers = self
-                    .dht_closest(target, dht::K)
-                    .into_iter()
-                    .filter(|(_, descriptor)| descriptor.id != from)
-                    .collect::<Vec<_>>();
+                let peers = self.dht_find_node_answer(target, from);
                 self.queue_control_band(
                     Some(from),
                     reply_addr,
@@ -3050,16 +3159,7 @@ impl Node {
             }
             return;
         }
-        if self.candidates.len() >= MAX_CANDIDATES {
-            if let Some(stalest) = self
-                .candidates
-                .iter()
-                .min_by_key(|(_, candidate)| candidate.last_refresh_ms)
-                .map(|(id, _)| *id)
-            {
-                self.candidates.remove(&stalest);
-            }
-        }
+        self.make_candidate_room();
         self.candidates.insert(
             id,
             Candidate {
@@ -3125,16 +3225,8 @@ impl Node {
         if id == self.local_id() || self.peers.contains_key(&id) {
             return false;
         }
-        if self.candidates.len() >= MAX_CANDIDATES && !self.candidates.contains_key(&id) {
-            // Keep the map bounded; drop the stalest candidate.
-            if let Some(stalest) = self
-                .candidates
-                .iter()
-                .min_by_key(|(_, c)| c.last_refresh_ms)
-                .map(|(id, _)| *id)
-            {
-                self.candidates.remove(&stalest);
-            }
+        if !self.candidates.contains_key(&id) {
+            self.make_candidate_room();
         }
         if let Some(existing) = self.candidates.get_mut(&id) {
             if descriptor.seq >= existing.descriptor.seq {
@@ -3316,6 +3408,80 @@ impl Node {
         let timeout = CANDIDATE_TIMEOUT_MS;
         self.candidates
             .retain(|_, candidate| now.saturating_sub(candidate.last_refresh_ms) <= timeout);
+        if now < self.next_candidate_prune {
+            return;
+        }
+        self.next_candidate_prune = now + CANDIDATE_PRUNE_INTERVAL_MS;
+        // Ignore distant players: a plain gossip candidate well outside our
+        // gossip radius is never dialled (`queue_candidate_hellos`), so
+        // holding it only costs memory and gossip scans. Seeds and DHT finds
+        // are dialled whatever the distance and stay.
+        let gossip = self
+            .upload_radii
+            .current()
+            .gossip
+            .max(self.download_radii.current().gossip);
+        let limit = gossip * CANDIDATE_FAR_FACTOR;
+        let far: Vec<PeerId> = self
+            .candidates
+            .iter()
+            .filter(|(id, candidate)| {
+                !candidate.bootstrap
+                    && !candidate.dht
+                    && self.candidate_distance(id, candidate) > limit
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in far {
+            self.candidates.remove(&id);
+            self.candidates_pruned_far += 1;
+        }
+    }
+
+    /// Ground distance to a candidate. On Earth a remembered location key
+    /// beats the raw descriptor position, which may be in the candidate's
+    /// own floating-origin frame; otherwise both are in the map frame.
+    fn candidate_distance(&self, id: &PeerId, candidate: &Candidate) -> f32 {
+        if self.earth_keys && self.routing.local_key().is_some() {
+            if let Some(known) = self.known_keys.get(id) {
+                return dht::key_distance_sq_m(self.location_key, known.key, true).sqrt() as f32;
+            }
+        }
+        self.position.distance(candidate.descriptor.position)
+    }
+
+    /// Keep the candidate map under `MAX_CANDIDATES` before an insert by
+    /// dropping the farthest batch. Distance, not staleness: in a crowd the
+    /// stalest entry can be a player beside us while far ones stay fresh.
+    /// Bootstrap seeds are evicted last.
+    fn make_candidate_room(&mut self) {
+        if self.candidates.len() < MAX_CANDIDATES {
+            return;
+        }
+        let mut ranked: Vec<(bool, f32, PeerId)> = self
+            .candidates
+            .iter()
+            .map(|(id, candidate)| {
+                (!candidate.bootstrap, self.candidate_distance(id, candidate), *id)
+            })
+            .collect();
+        let evict = (self.candidates.len() + 1 - MAX_CANDIDATES)
+            .max(CANDIDATE_EVICT_BATCH)
+            .min(ranked.len());
+        // Farthest (and non-seed) first.
+        let farthest_first = |a: &(bool, f32, PeerId), b: &(bool, f32, PeerId)| {
+            b.0.cmp(&a.0)
+                .then(b.1.total_cmp(&a.1))
+                .then(a.2.cmp(&b.2))
+        };
+        if evict < ranked.len() {
+            ranked.select_nth_unstable_by(evict - 1, farthest_first);
+            ranked.truncate(evict);
+        }
+        for (_, _, id) in ranked {
+            self.candidates.remove(&id);
+            self.candidates_evicted += 1;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -3737,47 +3903,56 @@ impl Node {
         exclude: Option<PeerId>,
     ) -> Vec<PeerDescriptor> {
         let mut seen: HashSet<PeerId> = HashSet::new();
-        let mut out: Vec<PeerDescriptor> = Vec::new();
         if let Some(id) = exclude {
             seen.insert(id);
         }
         seen.insert(self.local_id());
 
-        let mut consider = |descriptor: &PeerDescriptor| {
-            if out.len() >= MAX_GOSSIP_SHARE {
-                return;
-            }
-            let id = descriptor.id;
-            if seen.contains(&id) {
-                return;
+        // Every eligible descriptor, then the MAX_GOSSIP_SHARE nearest to the
+        // viewer. Taking the first ones in map order would hand a viewer in a
+        // crowd a random sample and leave the players right beside it unknown.
+        // Connected peers come first so their (fresher) descriptor wins.
+        let mut eligible: Vec<(f32, &PeerDescriptor)> = Vec::new();
+        let all = self
+            .peers
+            .values()
+            .map(|peer| &peer.descriptor)
+            .chain(self.candidates.values().map(|candidate| &candidate.descriptor));
+        for descriptor in all {
+            if seen.contains(&descriptor.id) {
+                continue;
             }
             let distance = viewer_pos.distance(descriptor.position);
-            if distance > viewer_radii.gossip {
-                return;
+            if distance > viewer_radii.gossip || !may_share(viewer_pos, descriptor) {
+                continue;
             }
-            if !may_share(viewer_pos, descriptor) {
-                return;
-            }
-            seen.insert(id);
-            let mut share = descriptor.clone();
-            if share.relay_only {
-                share.endpoint.clear();
-                share.udp_endpoint.clear();
-            } else if let Some(peer) = self.peers.get(&id) {
-                if let Some(observed) = &peer.observed_udp {
-                    share.udp_endpoint = observed.clone();
-                }
-            }
-            out.push(share);
+            seen.insert(descriptor.id);
+            eligible.push((distance, descriptor));
+        }
+        let by_distance = |a: &(f32, &PeerDescriptor), b: &(f32, &PeerDescriptor)| {
+            a.0.total_cmp(&b.0).then(a.1.id.cmp(&b.1.id))
         };
+        if eligible.len() > MAX_GOSSIP_SHARE {
+            eligible.select_nth_unstable_by(MAX_GOSSIP_SHARE - 1, by_distance);
+            eligible.truncate(MAX_GOSSIP_SHARE);
+        }
+        eligible.sort_by(by_distance);
 
-        for peer in self.peers.values() {
-            consider(&peer.descriptor);
-        }
-        for candidate in self.candidates.values() {
-            consider(&candidate.descriptor);
-        }
-        out
+        eligible
+            .into_iter()
+            .map(|(_, descriptor)| {
+                let mut share = descriptor.clone();
+                if share.relay_only {
+                    share.endpoint.clear();
+                    share.udp_endpoint.clear();
+                } else if let Some(peer) = self.peers.get(&share.id) {
+                    if let Some(observed) = &peer.observed_udp {
+                        share.udp_endpoint = observed.clone();
+                    }
+                }
+                share
+            })
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -4181,6 +4356,8 @@ impl Node {
         let mut stats = NodeStats {
             peers_known: self.peers.len(),
             candidates: self.candidates.len(),
+            candidates_evicted: self.candidates_evicted,
+            candidates_pruned_far: self.candidates_pruned_far,
             last_utilisation: self.last_util,
             bucket_tokens: self.bucket.tokens,
             bytes_sent: self.stats.bytes_sent,
@@ -4249,6 +4426,130 @@ fn user_jitter(hash: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lone_node(name: &str) -> Node {
+        let net = crate::InMemoryNetwork::new();
+        let session = crate::session_id(name);
+        let local = PeerId::from_u64(7);
+        let t = net.attach(local, session, b"local".to_vec());
+        let mut node = Node::new(local, NodeConfig::new(session), Box::new(t));
+        node.set_position(Vec3::ZERO);
+        node
+    }
+
+    fn descriptor_at(n: u64, x: f32) -> PeerDescriptor {
+        PeerDescriptor::new(
+            PeerId::from_u64(1000 + n),
+            format!("p{n}").into_bytes(),
+            Vec3::new(x, 0.0, 0.0),
+            Radii::default(),
+            Radii::default(),
+        )
+    }
+
+    #[test]
+    fn gossip_shares_the_peers_nearest_the_viewer() {
+        let mut node = lone_node("gossip-nearest");
+        // 200 candidates, all inside the gossip radius; insertion order is
+        // far-to-near so map order cannot pass the test by accident.
+        for n in (1..=200u64).rev() {
+            node.add_candidate(descriptor_at(n, n as f32 * 5.0), 1);
+        }
+        let viewer = Vec3::new(1000.0, 0.0, 0.0);
+        let shared = node.discoverable_for(viewer, &Radii::default(), None);
+        assert_eq!(shared.len(), MAX_GOSSIP_SHARE);
+        // Nearest to the viewer at x = 1000: n = 169..=200 (845..1000 m).
+        let worst = shared
+            .iter()
+            .map(|d| viewer.distance(d.position))
+            .fold(0.0f32, f32::max);
+        assert!(worst <= 31.0 * 5.0 + 0.1, "farthest shared {worst} m");
+        // Nearest first.
+        assert!(shared
+            .windows(2)
+            .all(|w| viewer.distance(w[0].position) <= viewer.distance(w[1].position)));
+    }
+
+    #[test]
+    fn full_candidate_map_drops_the_farthest_not_the_stalest() {
+        let mut node = lone_node("evict-farthest");
+        // Far candidates are the freshest; near ones the stalest.
+        for n in 0..MAX_CANDIDATES as u64 {
+            let x = 1.0 + n as f32 * 0.5;
+            node.add_candidate(descriptor_at(n, x), 10_000 - n);
+        }
+        assert_eq!(node.candidates.len(), MAX_CANDIDATES);
+        node.add_candidate(descriptor_at(999_999, 0.5), 20_000);
+        assert_eq!(node.candidates.len(), MAX_CANDIDATES - CANDIDATE_EVICT_BATCH + 1);
+        assert_eq!(node.candidates_evicted, CANDIDATE_EVICT_BATCH as u64);
+        // The nearest (and stalest) survive; the farthest batch is gone.
+        assert!(node.candidates.contains_key(&PeerId::from_u64(1000)));
+        assert!(!node
+            .candidates
+            .contains_key(&PeerId::from_u64(1000 + MAX_CANDIDATES as u64 - 1)));
+        let limit = 1.0 + (MAX_CANDIDATES - CANDIDATE_EVICT_BATCH) as f32 * 0.5;
+        assert!(node
+            .candidates
+            .values()
+            .all(|c| c.descriptor.position.x <= limit));
+    }
+
+    #[test]
+    fn far_plain_candidates_are_forgotten_but_seeds_and_dht_finds_stay() {
+        let mut node = lone_node("prune-far");
+        let far = Radii::default().gossip * CANDIDATE_FAR_FACTOR + 100.0;
+        node.add_candidate(descriptor_at(1, 100.0), 1);
+        node.add_candidate(descriptor_at(2, far), 1);
+        node.add_dht_candidate(descriptor_at(3, far), 1);
+        node.remember_peer(descriptor_at(4, far), 1, true);
+        node.expire_candidates(1);
+        assert!(node.candidates.contains_key(&PeerId::from_u64(1001)));
+        assert!(!node.candidates.contains_key(&PeerId::from_u64(1002)));
+        assert!(node.candidates.contains_key(&PeerId::from_u64(1003)));
+        assert!(node.candidates.contains_key(&PeerId::from_u64(1004)));
+        assert_eq!(node.candidates_pruned_far, 1);
+    }
+
+    #[test]
+    fn find_node_answer_mixes_xor_and_ground_neighbours() {
+        let mut node = lone_node("findnode-mix");
+        // We sit just left of the x = 2^31 boundary (the key's top bit).
+        let here = dht::join_key((1 << 31) - 1, 1 << 31);
+        node.set_location_key(here);
+        // 1 cm away across the boundary: XOR-far, so XOR alone omits it.
+        let across = descriptor_at(1, 0.0);
+        node.add_candidate(across.clone(), 1);
+        node.learn_secondhand_key(across.id, dht::join_key(1 << 31, 1 << 31), 1);
+        // Same side, metres away: XOR-near.
+        for n in 0..dht::K as u64 * 2 {
+            let d = descriptor_at(10 + n, 0.0);
+            node.add_candidate(d.clone(), 1);
+            node.learn_secondhand_key(
+                d.id,
+                dht::join_key((1 << 31) - 1000 - n as u32, 1 << 31),
+                1,
+            );
+        }
+        let asker = PeerId::from_u64(1010);
+        assert!(node
+            .dht_closest(here, dht::K)
+            .iter()
+            .all(|(_, d)| d.id != across.id));
+        let answer = node.dht_find_node_answer(here, asker);
+        assert_eq!(answer.len(), dht::K);
+        assert!(answer.iter().any(|(_, d)| d.id == across.id));
+        assert!(answer.iter().all(|(_, d)| d.id != asker));
+        // The first half is still the XOR-closest, for lookup progress.
+        let xor: Vec<PeerId> = node
+            .dht_closest(here, dht::K)
+            .into_iter()
+            .map(|(_, d)| d.id)
+            .filter(|id| *id != asker)
+            .take(dht::K / 2)
+            .collect();
+        let head: Vec<PeerId> = answer.iter().take(dht::K / 2).map(|(_, d)| d.id).collect();
+        assert_eq!(head, xor);
+    }
 
     fn cell_refine_fixture(
         peers: usize,

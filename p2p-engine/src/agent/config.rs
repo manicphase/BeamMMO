@@ -216,6 +216,7 @@ impl SavedConfig {
             config.p2p_udp_port = defaults.p2p_udp_port;
             changed = true;
         }
+        changed |= config.migrate_upload_default();
         if config.instance_id.trim().is_empty() {
             config.instance_id = new_instance_id();
             changed = true;
@@ -224,6 +225,17 @@ impl SavedConfig {
             let _ = config.save();
         }
         config
+    }
+
+    /// A saved upload of exactly the old default was never chosen by the
+    /// user: move it to the current default. Returns true when changed.
+    fn migrate_upload_default(&mut self) -> bool {
+        if self.upload_bps == OLD_DEFAULT_UPLOAD_BPS {
+            self.upload_bps = DEFAULT_UPLOAD_BPS;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -297,6 +309,17 @@ fn new_instance_id() -> String {
 }
 
 impl AgentConfig {
+    /// The upload target the node actually uses. A dedicated seed still on
+    /// the player default gets the larger seed budget; this is not written
+    /// back, so the saved config keeps the player value.
+    pub fn effective_upload_bps(&self) -> u32 {
+        if self.seed_only && self.upload_bps == DEFAULT_UPLOAD_BPS {
+            SEED_UPLOAD_BPS
+        } else {
+            self.upload_bps
+        }
+    }
+
     pub fn config_path() -> PathBuf {
         SavedConfig::path()
     }
@@ -337,7 +360,7 @@ impl Default for AgentConfig {
             no_web: false,
             peer_cache: true,
             peer_cache_path: None,
-            upload_bps: 256 * 1024,
+            upload_bps: DEFAULT_UPLOAD_BPS,
             download_bps: 1024 * 1024,
             max_connections: 24,
             max_players: 32,
@@ -493,7 +516,7 @@ impl AgentConfig {
                 }
                 "--web-bind" => cfg.web_bind = value("--web-bind")?,
                 "--no-web" => cfg.no_web = true,
-                "--no-open-dashboard" => cfg.open_dashboard = false,
+                "--no-open-dashboard" | "--no-browser" => cfg.open_dashboard = false,
                 "--open-dashboard" => cfg.open_dashboard = true,
                 "--beammp-launcher" => cfg.beammp_launcher = Some(value("--beammp-launcher")?),
                 "--max-render-cars" => {
@@ -672,7 +695,10 @@ OPTIONS:
   --web-port <PORT>           Dashboard port (default 8420, 0 = ephemeral).
   --web-bind <ADDR>           Dashboard bind address (default 127.0.0.1).
   --no-web                    Disable the web dashboard.
-  --no-open-dashboard         Do not open the dashboard in a browser on startup.
+  --no-browser                Do not open the dashboard in a browser on startup
+                              (same as --no-open-dashboard). The dashboard
+                              still runs; browse to its URL, and use its
+                              Quit button to stop the agent.
   --open-dashboard            Open the dashboard on startup (default).
   --beammp-launcher <PATH>    BeamMP Launcher path for the dashboard button.
   --max-render-cars <N>       Max remote cars rendered locally (default 8; 0 = all).
@@ -681,7 +707,8 @@ OPTIONS:
   --render-target-ups <N>     Auto-render target game updates/s (default 50).
   --max-peers <N>             Max active peers (default 24).
   --max-players <N>           Max players shown to the game (default 32).
-  --upload-bps <BYTES/SEC>    Upload target, split 1/3 per radius (default 262144).
+  --upload-bps <BYTES/SEC>    Upload target, split 1/3 per radius (default 393216,
+                              384 KiB/s; 1048576 with --seed-only).
   --download-bps <BYTES/SEC>  Download target, split 1/3 per radius (default 1048576).
   --bandwidth <BYTES/SEC>     Alias for --upload-bps (backwards compatibility).
   --radii <RT,LF,GOSSIP>      Initial radii for both directions (default 150,650,1600).
@@ -718,6 +745,21 @@ NOTES:
     install the client mod; Direct Connect itself is served locally.
   * The agent never contacts the BeamMP backend; any/empty auth key is accepted.
 "#;
+
+/// Default upload target, bytes/second (384 KiB/s, about 3.1 Mbit/s).
+///
+/// Sized for the slow end of European fixed broadband rather than the median:
+/// a quarter of a ~10-12 Mbit/s VDSL/cable upload, so the player's own game,
+/// voice and calls keep headroom. It still covers ~32 realtime peers at
+/// 20 Hz (~175 KB/s) with room for snapshots, gossip and lookups.
+pub const DEFAULT_UPLOAD_BPS: u32 = 384 * 1024;
+/// Upload default for a dedicated `--seed-only` relay (1 MiB/s). A seed in a
+/// busy area answers every newcomer's bootstrap; at player budgets its backlog
+/// overflowed and those answers were dropped.
+pub const SEED_UPLOAD_BPS: u32 = 1024 * 1024;
+/// The default saved by releases up to 0.3.4. A saved config holding exactly
+/// this value was never changed by the user and moves to the new default.
+const OLD_DEFAULT_UPLOAD_BPS: u32 = 256 * 1024;
 
 pub fn from_env() -> Result<AgentConfig, String> {
     AgentConfig::from_args(env::args().skip(1))
@@ -758,5 +800,49 @@ mod tests {
         assert_eq!(cfg.p2p_port, 0);
         assert_eq!(cfg.p2p_udp_port, 0);
         assert!(cfg.no_config);
+    }
+
+    #[test]
+    fn upload_default_and_seed_only_budget() {
+        let parse = |args: &[&str]| {
+            AgentConfig::from_args(args.iter().map(|arg| arg.to_string())).expect("config")
+        };
+        let player = parse(&["--no-config", "--host"]);
+        assert_eq!(player.upload_bps, DEFAULT_UPLOAD_BPS);
+        // `--host` is every public-swarm player; only a dedicated seed gets more.
+        assert_eq!(player.effective_upload_bps(), DEFAULT_UPLOAD_BPS);
+        let seed = parse(&["--no-config", "--seed-only"]);
+        assert_eq!(seed.effective_upload_bps(), SEED_UPLOAD_BPS);
+        // Not written back: a saved config keeps the player value.
+        assert_eq!(SavedConfig::from_cfg(&seed).upload_bps, DEFAULT_UPLOAD_BPS);
+        let custom = parse(&["--no-config", "--seed-only", "--upload-bps", "50000"]);
+        assert_eq!(custom.effective_upload_bps(), 50000);
+    }
+
+    #[test]
+    fn saved_old_default_upload_moves_to_the_new_default() {
+        let mut old = SavedConfig {
+            upload_bps: OLD_DEFAULT_UPLOAD_BPS,
+            ..SavedConfig::default()
+        };
+        assert!(old.migrate_upload_default());
+        assert_eq!(old.upload_bps, DEFAULT_UPLOAD_BPS);
+        // A value the user picked is kept.
+        let mut chosen = SavedConfig {
+            upload_bps: 200_000,
+            ..SavedConfig::default()
+        };
+        assert!(!chosen.migrate_upload_default());
+        assert_eq!(chosen.upload_bps, 200_000);
+    }
+
+    #[test]
+    fn no_browser_keeps_the_dashboard_closed() {
+        let parse = |args: &[&str]| {
+            AgentConfig::from_args(args.iter().map(|arg| arg.to_string())).expect("config")
+        };
+        assert!(parse(&["--no-config"]).open_dashboard);
+        assert!(!parse(&["--no-config", "--no-browser"]).open_dashboard);
+        assert!(!parse(&["--no-config", "--no-open-dashboard"]).open_dashboard);
     }
 }
