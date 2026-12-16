@@ -5,7 +5,7 @@ rem Usage: BeamMMO.cmd [--no-browser]   (do not open the dashboard in a browser)
 set "EXTRA="
 if /i "%~1"=="--no-browser" set "EXTRA=--no-browser"
 echo.
-echo  BeamMMO v0.3.5_standalone
+echo  BeamMMO v0.3.6_standalone
 echo  ---------------
 echo  Leave the seed blank to join the public swarm and relay for others.
 echo  Or paste a host seed (host:port) if Mainline DHT is blocked.

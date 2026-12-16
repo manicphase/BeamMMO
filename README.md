@@ -61,7 +61,8 @@ alias. The package also adds an application-menu entry. At the seed prompt,
 press Enter to host/join the public swarm; the dashboard opens at
 <http://127.0.0.1:8420/>.
 
-Requirements: a 64-bit Linux desktop and BeamNG.drive 0.40.6.0 from Steam. The
+Requirements: a 64-bit Linux desktop and BeamNG.drive 0.41.0.0 from Steam
+(the native client also accepts 0.40.6.0; all players must use the same version). The
 package's post-install script opens the default BeamMMO ranges in ufw (TCP
 41200-41299 and UDP 59000-59099). If the dashboard still reports a firewall
 warning, open **Network ports**: it shows the exact rule in a read-only box with

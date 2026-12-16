@@ -1,4 +1,4 @@
-BeamMMO v0.3.5_standalone
+BeamMMO v0.3.6_standalone
 ==============
 
 BeamMMO runs BeamNG.drive through a peer-to-peer swarm. The installer contains
@@ -7,7 +7,8 @@ not need to be installed separately.
 
 Requirements
 ------------
-- BeamNG.drive 0.40.6.0 from Steam.
+- BeamNG.drive 0.41.0.0 from Steam (the native client also accepts 0.40.6.0;
+  all players must use the same version).
 - Windows 10/11 or a 64-bit Linux desktop.
 - Same BeamNG version and map as the other players.
 - No separate BeamMP installation is required; the launcher is included.

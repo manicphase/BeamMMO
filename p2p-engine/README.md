@@ -197,13 +197,15 @@ own pid namespace, so BeamNG never sees colliding ids.
 
 ## Requirements
 
-* BeamNG.drive with the BeamMP client mod installed (the BeamMP Launcher
-  normally installs it; an internet connection is needed the first time so the
-  launcher can update the mod).
+* BeamNG.drive 0.41.0.0 from Steam (the included native client also accepts
+  0.40.6.0; every player must use the same game version).
 * The **same BeamNG version, level and mods** on every player's machine. This
-  project does not distribute mods (the launcher is told the mod list is empty).
+  project does not distribute mods (the agent tells BeamMP's server side that
+  the mod list is empty).
 * Rust 1.75+ to build.
-* BeamMP Launcher must be running on the same machine as the agent.
+* No separate BeamMP installation is required for normal play: the agent
+  provides the BeamMP-compatible server and installs its native client mod.
+  Separately installed BeamMP mods are disabled by the native client on 0.41.
 
 ## Build
 
@@ -572,7 +574,7 @@ rate, one-third budget and utilisation bar.
 | Symptom | Likely cause / fix |
 | --- | --- |
 | Game says "Connection failed" | The agent is not running, or the game's Direct Connect port doesn't match `--port`. |
-| "Outdated version" / version mismatch | Update the BeamMP Launcher/client mod; the agent accepts any `VC` string, but the game and mod must match. |
+| "Outdated version" / version mismatch | Update BeamMMO and BeamNG so the native client matches the game; the agent accepts any `VC` string, and separately installed BeamMP mods are not used. |
 | Players visible but cars missing | Different `--map`, BeamNG version or installed mods. This project does not sync mods. |
 | Players only appear when close | Working as designed: outside the realtime/low-frequency bands only presence/gossip is exchanged. |
 | No peers at all | Check the `--key` and `--seed` endpoint; the seed must be TCP-reachable. Look for `bootstrap returned N peer(s)` in the logs. |
